@@ -39,7 +39,7 @@ class ApkContentAnalyzerTest {
             )
         )
 
-        val findings = ApkContentAnalyzer.inspect(file, includeSensitive = false)
+        val findings = ApkContentAnalyzer.inspect(file)
         val dexEvidence = assertNotNull(findings.evidence.singleOrNull { it.path.endsWith("classes.dex") })
         assertTrue(SignalKind.MODEL_FAMILY in dexEvidence.kinds)
         assertTrue(BinaryScanner.isLlmCapable(dexEvidence))
@@ -51,7 +51,7 @@ class ApkContentAnalyzerTest {
     fun `apk without llm signals yields no evidence`() {
         val file = apk(mapOf("classes.dex" to dex("android/app/Activity", "okhttp3/OkHttpClient")))
 
-        val findings = ApkContentAnalyzer.inspect(file, includeSensitive = false)
+        val findings = ApkContentAnalyzer.inspect(file)
         assertTrue(findings.evidence.isEmpty())
         assertTrue(findings.models.isEmpty())
     }
@@ -61,7 +61,7 @@ class ApkContentAnalyzerTest {
         val gguf = "GGUF".toByteArray() + ByteArray(2048)
         val file = apk(mapOf("assets/models/tiny.gguf" to gguf))
 
-        val findings = ApkContentAnalyzer.inspect(file, includeSensitive = false)
+        val findings = ApkContentAnalyzer.inspect(file)
         assertTrue(findings.models.any { it.path.endsWith("tiny.gguf") })
     }
 
@@ -84,12 +84,34 @@ class ApkContentAnalyzerTest {
             )
         )
 
-        val findings = ApkContentAnalyzer.inspect(file, includeSensitive = false)
+        val findings = ApkContentAnalyzer.inspect(file)
         assertEquals(1, findings.evidence.size)
         val dexEvidence = findings.evidence.single()
         assertTrue(dexEvidence.path.endsWith("classes.dex"))
         assertEquals(64, dexEvidence.sha256?.length)
         assertTrue(findings.models.any { it.path.endsWith("assets/blob.pak") })
         assertEquals(2, findings.files)
+    }
+
+    @Test
+    fun `large high-entropy opaque asset blob is skipped while res raw xml is scanned`() {
+        val rng = java.util.Random(7)
+        val opaqueBlob = ByteArray(4 * 1024 * 1024 + 1024).also { buf ->
+            rng.nextBytes(buf)
+            "llama_decode".toByteArray().copyInto(buf, 8192)
+        }
+        val rawXml = "<config>llama_decode llm_model</config>".toByteArray()
+        val file = apk(
+            mapOf(
+                "assets/game_pack.dat" to opaqueBlob,
+                "res/raw/llm_cfg.xml" to rawXml,
+                "res/layout/main.xml" to "<layout>llama_decode</layout>".toByteArray(),
+            )
+        )
+
+        val findings = ApkContentAnalyzer.inspect(file)
+        assertEquals(1, findings.evidence.size)
+        assertTrue(findings.evidence.single().path.endsWith("res/raw/llm_cfg.xml"))
+        assertEquals(1, findings.files)
     }
 }

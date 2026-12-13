@@ -4,6 +4,7 @@ import dev.lumen.DeviceInfo
 import dev.lumen.PackageRecord
 import dev.lumen.adb.Adb
 import dev.lumen.adb.shellQuote
+import dev.lumen.model.ApkScanCache
 import java.io.File
 import java.nio.file.Files
 import java.util.zip.ZipEntry
@@ -62,9 +63,10 @@ class DeviceScannerTest {
                 PackageRecord("com.example.b", "/b/split.apk", null, null, false),
             )
             val progress = mutableListOf<ScanProgress>()
-            val result = scanner.scan(device, packages, includeSensitive = false) { progress += it }
+            val result = scanner.scan(device, packages) { progress += it }
 
-            assertEquals(packages.map { it.packageName }, progress.filter { it.phase == "deep" }.map { it.packageName })
+            assertEquals(packages.map { it.packageName }.toSet(), progress.map { it.packageName }.toSet())
+            assertEquals(packages.size, progress.size)
             val first = result.apps.single { it.packageName == "com.example.a" }
             assertEquals("base.apk!/classes.dex", first.binaryEvidence.single().path)
             assertEquals(2, assertNotNull(first.coverage).binariesScanned)
@@ -163,7 +165,7 @@ class DeviceScannerTest {
             val scanner = DeviceScanner(Adb(script.absolutePath))
             val device = DeviceInfo("serial", "device", "", "", "", "", "", "", "", "")
             val packages = listOf(PackageRecord("com.example.app", "/a/base.apk", null, null, false))
-            val result = scanner.scan(device, packages, includeSensitive = false)
+            val result = scanner.scan(device, packages)
 
             assertEquals(listOf("/a/base.apk"), pullLog.readLines())
             val app = result.apps.single()
@@ -223,13 +225,148 @@ class DeviceScannerTest {
             val scanner = DeviceScanner(Adb(script.absolutePath))
             val device = DeviceInfo("serial", "device", "", "", "", "", "", "", "", "")
             val packages = listOf(PackageRecord("com.example.cfg", "/a/base.apk", null, null, false))
-            val result = scanner.scan(device, packages, includeSensitive = false)
+            val result = scanner.scan(device, packages)
 
             assertEquals(1, cfgShellCalls.readLines().size)
             val app = result.apps.single()
             assertEquals(1, app.configArtifacts.size)
             assertEquals(cfgOk.path, app.configArtifacts.single().path)
             assertTrue(app.warnings.any { it.contains(cfgMissing.path) })
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `incremental cache skips adb pull on unchanged APK and invalidates on change`() {
+        val directory = Files.createTempDirectory("lumen-cache-test-").toFile()
+        try {
+            val fixture = directory.resolve("fixture.apk")
+            ZipOutputStream(fixture.outputStream()).use { zip ->
+                zip.putNextEntry(ZipEntry("classes.dex"))
+                zip.write("dex\n035\u0000llama_decode\u0000llm_model\u0000".toByteArray())
+                zip.closeEntry()
+                zip.putNextEntry(ZipEntry("assets/tiny.gguf"))
+                zip.write("GGUF".toByteArray() + ByteArray(512))
+                zip.closeEntry()
+            }
+            val pullLog = directory.resolve("pulls")
+            val mtimeFile = directory.resolve("mtime").apply { writeText("1700000000") }
+            val script = directory.resolve("adb")
+            script.writeText(
+                """
+                #!/bin/sh
+                case "${'$'}3" in
+                  push) exit 0 ;;
+                  pull)
+                    printf '%s\n' "${'$'}4" >> ${shellQuote(pullLog.path)}
+                    cp ${shellQuote(fixture.path)} "${'$'}5"
+                    exit 0
+                    ;;
+                  shell)
+                    case "${'$'}4" in
+                      sh\ /data/local/tmp/lumen_scan_models_*.sh)
+                        mt=${'$'}(cat ${shellQuote(mtimeFile.path)})
+                        printf 'K\tcom.example.cached\t/a/base.apk\t123456\t%s\n' "${'$'}mt"
+                        printf 'D\tcom.example.cached\n#DONE\n'
+                        ;;
+                    esac
+                    exit 0
+                    ;;
+                esac
+                exit 2
+                """.trimIndent() + "\n"
+            )
+            script.setExecutable(true)
+
+            val cache = ApkScanCache(directory.resolve("cache"))
+            val scanner = DeviceScanner(Adb(script.absolutePath), cache = cache)
+            val device = DeviceInfo("serial", "device", "", "", "", "", "", "", "", "")
+            val packages = listOf(PackageRecord("com.example.cached", "/a/base.apk", 10L, null, false))
+
+            val first = scanner.scan(device, packages, useCache = true)
+            assertEquals(1, pullLog.readLines().size)
+            assertEquals(1, first.apps.single().binaryEvidence.size)
+
+            // Second scan with identical size + mtime hits cache: zero additional adb pull.
+            val second = scanner.scan(device, packages, useCache = true)
+            assertEquals(1, pullLog.readLines().size)
+            assertEquals(first.apps.single().binaryEvidence, second.apps.single().binaryEvidence)
+            assertTrue(assertNotNull(second.apps.single().coverage).notes.any { it.contains("复用本地缓存 1 个 APK") })
+
+            // Mutate mtime -> cache invalidates and pulls again.
+            mtimeFile.writeText("1700009999")
+            scanner.scan(device, packages, useCache = true)
+            assertEquals(2, pullLog.readLines().size)
+
+            // useCache = false bypasses cache.
+            scanner.scan(device, packages, useCache = false)
+            assertEquals(3, pullLog.readLines().size)
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `large media-heavy APK streams only code and model entries without adb pull`() {
+        val directory = Files.createTempDirectory("lumen-stream-apk-test-").toFile()
+        try {
+            val largeApk = directory.resolve("large.apk")
+            ZipOutputStream(largeApk.outputStream()).use { zip ->
+                zip.putNextEntry(ZipEntry("classes.dex"))
+                zip.write("dex\n035\u0000llama_decode\u0000llm_model\u0000".toByteArray())
+                zip.closeEntry()
+                zip.putNextEntry(ZipEntry("assets/tiny.gguf"))
+                zip.write("GGUF".toByteArray() + ByteArray(512))
+                zip.closeEntry()
+                zip.putNextEntry(ZipEntry("assets/promo.mp4"))
+                zip.write(ByteArray(2 * 1024 * 1024))
+                zip.closeEntry()
+            }
+            val pullLog = directory.resolve("pulls")
+            val script = directory.resolve("adb")
+            script.writeText(
+                """
+                #!/bin/sh
+                case "${'$'}3" in
+                  push) exit 0 ;;
+                  pull)
+                    printf '%s\n' "${'$'}4" >> ${shellQuote(pullLog.path)}
+                    cp ${shellQuote(largeApk.path)} "${'$'}5"
+                    exit 0
+                    ;;
+                  exec-out)
+                    # Run the generated stream script directly against the local fixture APK.
+                    shift 3
+                    exec "${'$'}@"
+                    ;;
+                  shell)
+                    case "${'$'}4" in
+                      sh\ /data/local/tmp/lumen_scan_models_*.sh)
+                        # Report remote size as 40 MiB to trigger selective streaming.
+                        printf 'K\tcom.example.big\t%s\t41943040\t1700000000\n' ${shellQuote(largeApk.path)}
+                        printf 'D\tcom.example.big\n#DONE\n'
+                        ;;
+                    esac
+                    exit 0
+                    ;;
+                esac
+                exit 2
+                """.trimIndent() + "\n"
+            )
+            script.setExecutable(true)
+
+            val scanner = DeviceScanner(Adb(script.absolutePath), cache = null)
+            val device = DeviceInfo("serial", "device", "", "", "", "", "", "", "", "")
+            val packages = listOf(PackageRecord("com.example.big", largeApk.path, 1L, null, false))
+            val result = scanner.scan(device, packages, useCache = false)
+
+            // Selective streaming handled it directly: zero adb pull!
+            assertTrue(!pullLog.exists() || pullLog.readLines().isEmpty())
+            val app = result.apps.single()
+            assertEquals("large.apk!/classes.dex", app.binaryEvidence.single().path)
+            assertTrue(app.modelArtifacts.any { it.path.endsWith("tiny.gguf") })
+            assertTrue(assertNotNull(app.coverage).notes.any { it.contains("流式裁剪 1 个大 APK") })
         } finally {
             directory.deleteRecursively()
         }

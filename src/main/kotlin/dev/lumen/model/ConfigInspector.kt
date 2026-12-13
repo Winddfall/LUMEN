@@ -21,7 +21,6 @@ object ConfigInspector {
         path: String,
         declaredSize: Long?,
         content: String,
-        includeSensitive: Boolean,
     ): ConfigArtifact? {
         if (declaredSize != null && declaredSize > 2L * 1024 * 1024) return null
         val normalized = content.trim()
@@ -35,7 +34,7 @@ object ConfigInspector {
 
         try {
             val root = JsonParser.parseString(normalized)
-            walkJson(root, "$", modelFields, promptFields, includeSensitive, 0) { key, element ->
+            walkJson(root, "$", modelFields, promptFields, 0) { key, element ->
                 if (key in MODEL_REFERENCE_KEYS) {
                     referencesModel = true
                     if (key in LLM_REFERENCE_KEYS || containsLlmName(element)) {
@@ -55,7 +54,7 @@ object ConfigInspector {
                 modelFields += key
                 val value = match.groupValues[2].trim().removeSurrounding("\"")
                 if (PROMPT_HINTS.any(key::contains)) {
-                    promptFields += promptEvidence(key, value, includeSensitive)
+                    promptFields += promptEvidence(key, value)
                 }
                 if (key in MODEL_REFERENCE_KEYS) {
                     referencesModel = true
@@ -87,7 +86,6 @@ object ConfigInspector {
         path: String,
         modelFields: MutableSet<String>,
         promptFields: MutableList<PromptEvidence>,
-        includeSensitive: Boolean,
         depth: Int,
         onModelKey: (String, JsonElement) -> Unit,
     ) {
@@ -104,16 +102,16 @@ object ConfigInspector {
                     if (PROMPT_HINTS.any(lower::contains) && value.isJsonPrimitive &&
                         value.asJsonPrimitive.isString
                     ) {
-                        promptFields += promptEvidence(fieldPath, value.asString, includeSensitive)
+                        promptFields += promptEvidence(fieldPath, value.asString)
                     }
                     walkJson(
-                        value, fieldPath, modelFields, promptFields, includeSensitive, depth + 1, onModelKey
+                        value, fieldPath, modelFields, promptFields, depth + 1, onModelKey
                     )
                 }
             }
             is JsonArray -> element.forEachIndexed { index, child ->
                 walkJson(
-                    child, "$path[$index]", modelFields, promptFields, includeSensitive, depth + 1, onModelKey
+                    child, "$path[$index]", modelFields, promptFields, depth + 1, onModelKey
                 )
             }
             else -> Unit
@@ -134,12 +132,10 @@ object ConfigInspector {
     private fun promptEvidence(
         field: String,
         value: String,
-        includeSensitive: Boolean,
     ): PromptEvidence = PromptEvidence(
         field = field,
         valueLength = value.length,
         valueSha256 = sha256(value.toByteArray(Charsets.UTF_8)),
-        revealedText = value.takeIf { includeSensitive },
     )
 
     private val MODEL_REFERENCE_KEYS = setOf(

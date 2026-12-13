@@ -84,6 +84,39 @@ class Adb(private val bin: String = "adb") {
         local.parentFile?.mkdirs()
         return exec(listOf("-s", serial, "pull", remote, local.absolutePath), timeoutSec = 600)
     }
+
+    /**
+     * Runs an `adb` command (typically `exec-out`) and passes raw stdout bytes
+     * directly to [onStream] without line buffering or character decoding.
+     */
+    fun execRawStreaming(
+        args: List<String>,
+        timeoutSec: Long = 600,
+        onStream: (java.io.InputStream) -> Unit,
+    ): Boolean {
+        val process = ProcessBuilder(Exec.argv(bin, args))
+            .redirectError(ProcessBuilder.Redirect.DISCARD)
+            .start()
+        var streamError: Throwable? = null
+        try {
+            process.inputStream.use(onStream)
+        } catch (error: Throwable) {
+            streamError = error
+            process.destroyForcibly()
+        }
+        val finished = if (timeoutSec <= 0) {
+            process.waitFor()
+            true
+        } else {
+            process.waitFor(timeoutSec, TimeUnit.SECONDS)
+        }
+        if (!finished) {
+            process.destroyForcibly()
+            return false
+        }
+        if (streamError != null) return false
+        return process.exitValue() == 0
+    }
 }
 
 fun shellQuote(value: String): String = "'" + value.replace("'", "'\"'\"'") + "'"

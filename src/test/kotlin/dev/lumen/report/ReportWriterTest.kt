@@ -41,7 +41,6 @@ class ReportWriterTest {
                             field = "$.system_prompt",
                             valueLength = 12,
                             valueSha256 = "def",
-                            revealedText = null,
                         )
                     ),
                 )
@@ -67,7 +66,6 @@ class ReportWriterTest {
             apps = listOf(app),
             risks = emptyList(),
             warnings = emptyList(),
-            showSensitive = false,
         )
 
         val json = files.json.readText()
@@ -81,7 +79,7 @@ class ReportWriterTest {
     }
 
     @Test
-    fun `non llm details are collapsed unless all models are requested`() {
+    fun `non llm details are summarized without expanding full sections`() {
         val app = AppScan(
             packageName = "com.example",
             versionCode = 1,
@@ -130,24 +128,10 @@ class ReportWriterTest {
             apps = listOf(app),
             risks = listOf(risk),
             warnings = emptyList(),
-            showSensitive = false,
-            showAllModels = false,
-        )
-        val expanded = ReportWriter.write(
-            outputDir = Files.createTempDirectory("lumen-expanded-").toFile(),
-            device = device,
-            packages = listOf(packageRecord),
-            scannedPackages = 1,
-            failedPackages = emptySet(),
-            apps = listOf(app),
-            risks = listOf(risk),
-            warnings = emptyList(),
-            showSensitive = false,
-            showAllModels = true,
         )
 
         assertFalse(compact.markdown.readText().contains("segmenter.tflite"))
-        assertTrue(expanded.markdown.readText().contains("segmenter.tflite"))
+        assertTrue(compact.markdown.readText().contains("com.example"))
     }
 
     @Test
@@ -173,7 +157,6 @@ class ReportWriterTest {
             apps = emptyList(),
             risks = emptyList(),
             warnings = emptyList(),
-            showSensitive = false,
         )
 
         val markdown = files.markdown.readText()

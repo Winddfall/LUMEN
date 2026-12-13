@@ -178,7 +178,7 @@ object LlmSignatures {
     }
 
     /** Every signature that matched [text]. */
-    fun scan(text: String, offset: Long? = null, includeSensitive: Boolean = false): List<BinarySignal> {
+    fun scan(text: String, offset: Long? = null): List<BinarySignal> {
         if (text.length < 3) return emptyList()
         val lower = text.lowercase()
         val hits = ArrayList<BinarySignal>(2)
@@ -187,20 +187,20 @@ object LlmSignatures {
             hits += BinarySignal(
                 kind = signature.kind,
                 pattern = if (signature is Pattern) "${signature.id}:$matched" else signature.id,
-                sample = sampleFor(signature.kind, text, matched, includeSensitive),
+                sample = sampleFor(signature.kind, text, matched),
                 offset = offset,
             )
         }
         return hits
     }
 
-    private fun sampleFor(kind: SignalKind, text: String, matched: String, includeSensitive: Boolean): String {
+    private fun sampleFor(kind: SignalKind, text: String, matched: String): String {
         val trimmed = text.trim()
-        // Prompt bodies are user-facing secrets of the app; only key names stay visible.
-        if (kind == SignalKind.PROMPT && !includeSensitive && trimmed.length > matched.length + 8) {
+        // Prompt bodies are user-facing secrets of the app; always redacted in reports.
+        if (kind == SignalKind.PROMPT && trimmed.length > matched.length + 8) {
             return "${trimmed.take(24)}…（${trimmed.length} chars, sha256 ${
                 sha256(trimmed.toByteArray(Charsets.UTF_8)).take(16)
-            }，用 --show-sensitive 展开）"
+            }，原文已脱敏）"
         }
         if (trimmed.length <= MAX_SAMPLE_CHARS) return trimmed
         val at = trimmed.indexOf(matched).coerceAtLeast(0)

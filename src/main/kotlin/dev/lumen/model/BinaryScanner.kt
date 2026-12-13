@@ -27,13 +27,12 @@ object BinaryScanner {
         path: String,
         input: InputStream,
         declaredSize: Long? = null,
-        includeSensitive: Boolean = false,
         maxBytes: Long = DEFAULT_MAX_BYTES,
         computeHash: (() -> String)? = null,
     ): BinaryEvidence? {
         val digest = if (computeHash == null) MessageDigest.getInstance("SHA-256") else null
         val collector = SignalCollector()
-        val read = scanStream(input, maxBytes, includeSensitive, digest, collector)
+        val read = scanStream(input, maxBytes, digest, collector)
         val signals = collector.result()
         if (signals.isEmpty()) return null
         val complete = declaredSize == null || read >= declaredSize
@@ -71,7 +70,6 @@ object BinaryScanner {
     private fun scanStream(
         input: InputStream,
         maxBytes: Long,
-        includeSensitive: Boolean,
         digest: MessageDigest?,
         collector: SignalCollector,
     ): Long {
@@ -111,7 +109,7 @@ object BinaryScanner {
                     val absPos = bufBaseOffset + scanIdx
                     if ((mask and ByteAhoCorasick.TAG_UTF8) != 0 && absPos >= lastUtf8End) {
                         lastUtf8End = handleUtf8Hit(
-                            buf, validEnd, scanIdx, bufBaseOffset, includeSensitive, collector, lastUtf8End,
+                            buf, validEnd, scanIdx, bufBaseOffset, collector, lastUtf8End,
                         )
                     }
                     if ((mask and ByteAhoCorasick.TAG_UTF16LE) != 0 && scanIdx >= 1) {
@@ -119,7 +117,7 @@ object BinaryScanner {
                         if (absPos >= lastUtf16End[lane]) {
                             lastUtf16End[lane] = handleUtf16Hit(
                                 buf, validEnd, scanIdx, bufBaseOffset, bigEndian = false,
-                                includeSensitive, collector, lastUtf16End[lane],
+                                collector, lastUtf16End[lane],
                             )
                         }
                     }
@@ -128,7 +126,7 @@ object BinaryScanner {
                         if (absPos >= lastUtf16End[lane]) {
                             lastUtf16End[lane] = handleUtf16Hit(
                                 buf, validEnd, scanIdx, bufBaseOffset, bigEndian = true,
-                                includeSensitive, collector, lastUtf16End[lane],
+                                collector, lastUtf16End[lane],
                             )
                         }
                     }
@@ -155,7 +153,6 @@ object BinaryScanner {
         validEnd: Int,
         pos: Int,
         bufBaseOffset: Long,
-        includeSensitive: Boolean,
         collector: SignalCollector,
         prevEnd: Long,
     ): Long {
@@ -214,7 +211,7 @@ object BinaryScanner {
 
         if (e <= pos || (chars < MIN_ASCII && !(hasWide && chars >= 2))) return prevEnd
         val text = String(buf, s, e - s, Charsets.UTF_8)
-        LlmSignatures.scan(text, bufBaseOffset + s, includeSensitive).forEach(collector::add)
+        LlmSignatures.scan(text, bufBaseOffset + s).forEach(collector::add)
         return bufBaseOffset + e
     }
 
@@ -224,7 +221,6 @@ object BinaryScanner {
         pos: Int,
         bufBaseOffset: Long,
         bigEndian: Boolean,
-        includeSensitive: Boolean,
         collector: SignalCollector,
         prevEnd: Long,
     ): Long {
@@ -257,7 +253,7 @@ object BinaryScanner {
             idx += 2
         }
         val text = String(out)
-        LlmSignatures.scan(text, bufBaseOffset + s, includeSensitive).forEach(collector::add)
+        LlmSignatures.scan(text, bufBaseOffset + s).forEach(collector::add)
         return bufBaseOffset + e
     }
 

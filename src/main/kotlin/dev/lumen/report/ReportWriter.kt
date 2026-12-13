@@ -32,8 +32,6 @@ object ReportWriter {
         apps: List<AppScan>,
         risks: List<RiskFinding>,
         warnings: List<String>,
-        showSensitive: Boolean,
-        showAllModels: Boolean = false,
     ): ReportFiles {
         outputDir.mkdirs()
         val blindSpots = blindSpotsFor(device.platform)
@@ -41,8 +39,6 @@ object ReportWriter {
             metadata = ScanMetadata(
                 toolVersion = TOOL_VERSION,
                 generatedAt = OffsetDateTime.now().toString(),
-                showSensitive = showSensitive,
-                showAllModels = showAllModels,
             ),
             device = device.copy(serial = maskSerial(device.serial)),
             scannedPackages = scannedPackages,
@@ -164,17 +160,12 @@ object ReportWriter {
                         "${md(risk?.title ?: "仅信息")} |"
                 )
             }
-            if (!report.metadata.showAllModels) {
-                appendLine()
-                appendLine("非 LLM 模型默认只显示汇总；使用 `--all-models` 可展开全部证据。")
-            }
         }
         appendLine()
 
-        val detailedApps = if (report.metadata.showAllModels) report.apps else llmApps
-        if (detailedApps.isNotEmpty()) {
+        if (llmApps.isNotEmpty()) {
             appendLine("## 应用详情")
-            detailedApps.forEach { appendApp(this, it, report.risks.firstOrNull { risk -> risk.packageName == it.packageName }) }
+            llmApps.forEach { appendApp(this, it, report.risks.firstOrNull { risk -> risk.packageName == it.packageName }) }
         }
 
         appendLine()
@@ -270,9 +261,6 @@ object ReportWriter {
                         "    - 提示词字段 `${md(prompt.field)}` · ${prompt.valueLength} chars · " +
                             "SHA-256 `${prompt.valueSha256}`"
                     )
-                    prompt.revealedText?.let {
-                        builder.appendLine("    - 用户显式展开原文（敏感）：${md(it)}")
-                    }
                 }
             }
         }

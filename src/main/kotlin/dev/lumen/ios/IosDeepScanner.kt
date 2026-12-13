@@ -60,8 +60,8 @@ class IosDeepScanner(
 
     private val nonce = ByteArray(8).also(SecureRandom()::nextBytes).joinToString("") { "%02x".format(it) }
 
-    fun scan(roots: List<Root>, includeSensitive: Boolean, progress: (String) -> Unit = {}): Result {
-        val state = State(includeSensitive)
+    fun scan(roots: List<Root>, progress: (String) -> Unit = {}): Result {
+        val state = State()
 
         progress("列出容器文件")
         val (listed, executables) = listFiles(roots, state)
@@ -190,7 +190,7 @@ class IosDeepScanner(
         if (!done) state.warnings += "内容读取阶段没有返回完成标记，结果可能不完整"
     }
 
-    private inner class State(private val includeSensitive: Boolean) {
+    private inner class State {
         val evidence = mutableListOf<BinaryEvidence>()
         val models = mutableListOf<ModelArtifact>()
         val runtimes = mutableListOf<RuntimeArtifact>()
@@ -218,7 +218,7 @@ class IosDeepScanner(
             when (item.purpose) {
                 Purpose.BIN, Purpose.CODE -> {
                     val found = BinaryScanner.scan(
-                        item.container, item.path, content, item.size.takeIf { it > 0 }, includeSensitive,
+                        item.container, item.path, content, item.size.takeIf { it > 0 },
                     )
                     binaries++
                     binaryBytes += item.size.coerceAtLeast(0)
@@ -267,7 +267,6 @@ class IosDeepScanner(
                 path = item.path,
                 input = ByteArrayInputStream(bytes),
                 declaredSize = bytes.size.toLong(),
-                includeSensitive = includeSensitive,
                 computeHash = { dev.lumen.model.sha256(bytes) },
             )?.let(evidence::add)
             if (bytes.size <= CONFIG_BYTES && looksLikeText(bytes)) {
@@ -276,7 +275,6 @@ class IosDeepScanner(
                     path = item.path,
                     declaredSize = bytes.size.toLong(),
                     content = String(bytes, Charsets.UTF_8),
-                    includeSensitive = includeSensitive,
                 )?.let(configs::add)
             }
         }

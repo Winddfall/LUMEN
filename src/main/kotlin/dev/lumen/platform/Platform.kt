@@ -15,8 +15,7 @@ object Platform {
 
     fun describe(): String = "${System.getProperty("os.name")} ${System.getProperty("os.arch")}"
 
-    fun findAdb(explicit: String? = null): String? {
-        explicit?.takeIf(::usable)?.let { return it }
+    fun findAdb(): String? {
         System.getenv("ADB")?.takeIf { it.isNotBlank() }?.takeIf(::usable)?.let { return it }
         which("adb")?.let { return it }
 

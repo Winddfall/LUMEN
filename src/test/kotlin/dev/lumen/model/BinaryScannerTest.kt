@@ -77,22 +77,8 @@ class BinaryScannerTest {
         assertNotNull(evidence)
         val prompts = evidence.signals.filter { it.kind == SignalKind.PROMPT }
         assertTrue(prompts.isNotEmpty())
-        assertTrue(prompts.all { it.sample.contains("--show-sensitive") }, prompts.toString())
-
-        val revealed = BinaryScanner.scan("DATA", "/x/blob", ByteArrayInputStream(out.toByteArray()), includeSensitive = true)
-        assertTrue(revealed!!.signals.any { it.kind == SignalKind.PROMPT && it.sample.contains("导购专家") })
-    }
-
-    @Test
-    fun `string extractor reports both encodings with offsets`() {
-        val found = mutableListOf<Pair<Long, String>>()
-        val data = byteArrayOf(0) + "hello world".toByteArray() + byteArrayOf(0, 0) + "推荐模型".toByteArray(Charsets.UTF_16LE)
-        StringExtractor { offset, text -> found += offset to text }.apply {
-            feed(data, data.size)
-            finish()
-        }
-        assertTrue(found.contains(1L to "hello world"), found.toString())
-        assertTrue(found.any { it.second == "推荐模型" && it.first == 14L }, found.toString())
+        assertTrue(prompts.all { it.sample.contains("原文已脱敏") }, prompts.toString())
+        assertTrue(prompts.none { it.sample.contains("推荐理由") }, prompts.toString())
     }
 
     @Test

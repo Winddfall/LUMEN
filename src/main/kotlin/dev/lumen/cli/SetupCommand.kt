@@ -10,7 +10,7 @@ import dev.lumen.platform.ToolStatus
 
 internal fun setupCommand(options: Options) {
     Ui.banner(TOOL_VERSION)
-    val adb = Setup.inspectAdb(options.adb)
+    val adb = Setup.inspectAdb()
 
     if (adb.state == ToolState.READY) {
         inspectDeviceAndOfferScan(options, adb)
@@ -25,7 +25,7 @@ internal fun setupCommand(options: Options) {
     try {
         val path = Setup.installAdb { Ui.note(it) }
         Ui.good("adb 已安装：${path.absolutePath}")
-        val installed = Setup.inspectAdb(options.adb)
+        val installed = Setup.inspectAdb()
         inspectDeviceAndOfferScan(options, installed)
     } catch (error: SetupException) {
         throw CliError(error.message, error.hint)

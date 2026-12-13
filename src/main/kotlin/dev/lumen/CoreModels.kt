@@ -149,7 +149,6 @@ data class PromptEvidence(
     val field: String,
     val valueLength: Int,
     val valueSha256: String,
-    val revealedText: String? = null,
 )
 
 data class ConfigArtifact(
@@ -226,8 +225,6 @@ data class ScanMetadata(
     val schemaVersion: Int = SCHEMA_VERSION,
     val referenceTool: String = "NOIR reference patterns",
     val generatedAt: String,
-    val showSensitive: Boolean,
-    val showAllModels: Boolean = false,
 )
 
 data class ScanReport(

@@ -10,9 +10,7 @@ import dev.lumen.platform.Platform
 
 /** Detects Android devices for `scan` / `doctor`; jailbroken iOS uses the explicit `ios` command. */
 internal fun routedCommand(options: Options, command: String) {
-    Ui.forcePlain = options.plain
-
-    val adbPath = Platform.findAdb(options.adb)
+    val adbPath = Platform.findAdb()
     val detection = Router.detectAndroid(adbPath?.let { Adb(it) })
 
     when (val choice = Router.choose(detection, options.serial)) {

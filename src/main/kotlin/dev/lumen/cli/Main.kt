@@ -18,24 +18,17 @@ import kotlin.system.exitProcess
 
 internal data class Options(
     val command: String,
-    val adb: String?,
     val serial: String?,
     val output: File,
     val packageName: String?,
-    val only: Regex?,
     val includeSystem: Boolean,
-    val showSensitive: Boolean,
-    val allModels: Boolean,
     val iosHost: String,
     val iosPort: Int,
     val iosUser: String,
     val iosIdentity: String?,
     val iosKnownHosts: String?,
-    val deep: Boolean?,
     val yes: Boolean,
-    val apply: Boolean,
-    val plain: Boolean,
-    val notify: Boolean,
+    val noCache: Boolean = false,
     val positionals: List<String>,
 )
 
@@ -48,16 +41,13 @@ internal data class PackageSelection(
 internal fun selectScanPackages(
     allPackages: List<dev.lumen.PackageRecord>,
     packageName: String?,
-    only: Regex?,
     includeSystem: Boolean,
 ): PackageSelection {
-    val explicitTarget = packageName != null || only != null
-    val thirdPartyOnly = !includeSystem && !explicitTarget
+    val thirdPartyOnly = !includeSystem && packageName == null
     val skippedSystem = if (thirdPartyOnly) allPackages.count { it.isSystem } else 0
     val selected = allPackages.filter { record ->
         (!thirdPartyOnly || !record.isSystem) &&
-            (packageName == null || record.packageName == packageName) &&
-            (only == null || only.matches(record.packageName))
+            (packageName == null || record.packageName == packageName)
     }
     return PackageSelection(selected, skippedSystem, thirdPartyOnly)
 }
@@ -92,7 +82,7 @@ fun main(args: Array<String>) {
         Ui.problem(error.message, listOf(error.hint))
         exitProcess(1)
     } catch (error: Exception) {
-        Ui.problem(error.message ?: error::class.simpleName ?: "未知错误", listOf("加 --plain 重试；仍失败请带上这条信息反馈。"))
+        Ui.problem(error.message ?: error::class.simpleName ?: "未知错误", listOf("如果持续失败，请带上这条信息反馈。"))
         exitProcess(1)
     }
 }
@@ -108,7 +98,6 @@ private fun run(args: Array<String>) {
     }
 
     val options = parse(args.toList())
-    Ui.forcePlain = options.plain
     when (options.command) {
         "setup" -> return setupCommand(options)
         "plan" -> return planCommand(options)
@@ -121,10 +110,10 @@ private fun run(args: Array<String>) {
         return
     }
     if (options.command != "devices") throw CliError("未知命令：${options.command}")
-    val adbPath = Platform.findAdb(options.adb)
+    val adbPath = Platform.findAdb()
         ?: throw CliError(
             "没有找到 adb",
-            "运行 lumen setup 自动安装，或用 --adb /path/to/adb 指定路径。",
+            "运行 lumen setup 自动安装。",
         )
     val adb = Adb(adbPath)
     val inspector = DeviceInspector(adb)
@@ -163,12 +152,9 @@ internal fun runIos(options: Options) {
             Ui.section("扫描")
             Ui.row("目标", ssh.targetLabel)
             Ui.row("输出", options.output.path)
-            if (options.showSensitive) Ui.caution("敏感输出已开启：提示词原文将写入本地报告")
             println()
             val result = scanner.scan(
-                includeSensitive = options.showSensitive,
                 packageName = options.packageName,
-                packageRegex = options.only,
                 progress = { println("  · $it") },
             )
             val risks = result.apps.mapNotNull(RiskPolicy::assess)
@@ -181,8 +167,6 @@ internal fun runIos(options: Options) {
                 apps = result.apps,
                 risks = risks,
                 warnings = result.warnings,
-                showSensitive = options.showSensitive,
-                showAllModels = options.allModels,
             )
             val review = risks.count { it.level == dev.lumen.RiskLevel.REVIEW }
             val llmApps = result.apps.count { it.hasLlmEvidence }
@@ -207,7 +191,9 @@ internal fun runIos(options: Options) {
                 llm.sortedByDescending { it.verdict?.stage?.rank ?: 0 }.take(8).forEach { app ->
                     val name = app.displayName?.takeIf { it.isNotBlank() }
                     val cell = if (name != null) Ui.bold(name) + " " + Ui.dim(app.packageName) else app.packageName
-                    box.line(Ui.padAnsi(cell, 34) + Ui.ladder(app.verdict!!.stage))
+                    val ladder = Ui.ladder(app.verdict!!.stage)
+                    val nameWidth = (box.width - 4 - Ui.visibleWidth(ladder) - 2).coerceIn(14, 38)
+                    box.line(Ui.padAnsi(cell, nameWidth) + "  " + ladder)
                 }
                 if (llm.size > 8) box.line(Ui.dim("…另有 ${llm.size - 8} 个"))
                 box.line()
@@ -252,7 +238,7 @@ internal fun doctor(adb: Adb, inspector: DeviceInspector, options: Options) {
     box.top("LUMEN doctor")
     box.line()
     box.row("主机", Platform.describe())
-    box.row("adb", Platform.findAdb(options.adb) ?: "未找到")
+    box.row("adb", Platform.findAdb() ?: "未找到")
     box.line()
     box.divider("设备")
     box.line()
@@ -280,7 +266,7 @@ internal fun scan(adb: Adb, inspector: DeviceInspector, options: Options) {
         )
     }
     val allPackages = scanner.listPackages(device.serial)
-    val selection = selectScanPackages(allPackages, options.packageName, options.only, options.includeSystem)
+    val selection = selectScanPackages(allPackages, options.packageName, options.includeSystem)
     val packages = selection.packages
     if (packages.isEmpty()) {
         if (selection.thirdPartyOnly && selection.skippedSystemCount > 0) {
@@ -289,32 +275,22 @@ internal fun scan(adb: Adb, inspector: DeviceInspector, options: Options) {
                 "如需扫描全部系统应用，请加上 --all。",
             )
         }
-        val detail = options.packageName ?: options.only?.pattern ?: "全部应用"
+        val detail = options.packageName ?: "全部应用"
         throw CliError("没有找到匹配的应用：$detail")
     }
 
-    if (options.deep == false) {
-        Ui.caution("浅度扫描已移除：lumen scan 现在总是读取 APK 内容。")
-    }
     Ui.section("扫描")
     Ui.row("设备", "${device.displayName} ${Ui.dim("· Android ${device.androidRelease}")}")
     Ui.row("范围", formatScanScope(selection))
     Ui.row("输出", options.output.path)
-    if (options.showSensitive) Ui.caution("敏感输出已开启：匹配到的提示词原文会写入本地报告")
     println()
 
-    var beam = Ui.Beam(packages.size, "扫描")
-    var phase = "scan"
+    val beam = Ui.Beam(packages.size, "扫描")
     val result = scanner.scan(
         device = device,
         packages = packages,
-        includeSensitive = options.showSensitive,
+        useCache = !options.noCache && System.getenv("LUMEN_NO_CACHE") != "1",
     ) { progress ->
-        if (progress.phase != phase) {
-            beam.commit()
-            phase = progress.phase
-            beam = Ui.Beam(progress.total, if (phase == "deep") "分析" else "扫描")
-        }
         beam.update(progress.completed)
     }
     beam.commit()
@@ -334,8 +310,6 @@ internal fun scan(adb: Adb, inspector: DeviceInspector, options: Options) {
         apps = result.apps,
         risks = risks,
         warnings = allWarnings,
-        showSensitive = options.showSensitive,
-        showAllModels = options.allModels,
     )
 
     val review = risks.count { it.level == dev.lumen.RiskLevel.REVIEW }
@@ -364,7 +338,9 @@ internal fun scan(adb: Adb, inspector: DeviceInspector, options: Options) {
         llm.sortedByDescending { it.verdict?.stage?.rank ?: 0 }.take(8).forEach { app ->
             val name = app.displayName?.takeIf { it.isNotBlank() }
             val cell = if (name != null) Ui.bold(name) + " " + Ui.dim(app.packageName) else app.packageName
-            box.line(Ui.padAnsi(cell, 34) + Ui.ladder(app.verdict!!.stage))
+            val ladder = Ui.ladder(app.verdict!!.stage)
+            val nameWidth = (box.width - 4 - Ui.visibleWidth(ladder) - 2).coerceIn(14, 38)
+            box.line(Ui.padAnsi(cell, nameWidth) + "  " + ladder)
         }
         if (llm.size > 8) box.line(Ui.dim("…另有 ${llm.size - 8} 个"))
         box.line()
@@ -382,50 +358,32 @@ internal fun scan(adb: Adb, inspector: DeviceInspector, options: Options) {
     } else {
         Ui.note("lumen plan 可以把建议复核的应用生成可回滚的后台限制计划。")
     }
-    if (options.notify) {
-        dev.lumen.platform.Notifier.send(
-            "LUMEN 扫描完成",
-            "${result.completedPackages.size} 个应用，LLM 候选 $llmApps，建议复核 $review。报告：${files.markdown.name}",
-        )
-    }
+    dev.lumen.platform.Notifier.send(
+        "LUMEN 扫描完成",
+        "${result.completedPackages.size} 个应用，LLM 候选 $llmApps，建议复核 $review。报告：${files.markdown.name}",
+    )
 }
 
 private fun parse(args: List<String>): Options {
-    var adb: String? = null
     var serial: String? = null
     var output = File("lumen-out")
     var packageName: String? = null
-    var only: Regex? = null
     var includeSystem = false
-    var showSensitive = false
-    var allModels = false
     var iosHost = "127.0.0.1"
     var iosPort = 2222
     var iosUser = "root"
     var iosIdentity: String? = null
     var iosKnownHosts: String? = null
-    var deep: Boolean? = null
     var yes = false
-    var apply = false
-    var plain = false
-    var notify = true
+    var noCache = false
     val positionals = mutableListOf<String>()
 
     var index = 0
     while (index < args.size) {
         when (val arg = args[index]) {
-            "--adb" -> adb = requireValue(args, ++index, "--adb")
             "--serial" -> serial = requireValue(args, ++index, "--serial")
             "--out" -> output = File(requireValue(args, ++index, "--out"))
             "--pkg" -> packageName = requireValue(args, ++index, "--pkg")
-            "--only" -> {
-                val value = requireValue(args, ++index, "--only")
-                only = runCatching { Regex(value) }.getOrElse {
-                    throw CliError("--only 不是合法正则表达式：$value")
-                }
-            }
-            "--show-sensitive" -> showSensitive = true
-            "--all-models" -> allModels = true
             "--host" -> iosHost = requireValue(args, ++index, "--host")
             "--port" -> {
                 val value = requireValue(args, ++index, "--port")
@@ -434,14 +392,9 @@ private fun parse(args: List<String>): Options {
             "--user" -> iosUser = requireValue(args, ++index, "--user")
             "--identity" -> iosIdentity = requireValue(args, ++index, "--identity")
             "--known-hosts" -> iosKnownHosts = requireValue(args, ++index, "--known-hosts")
-            "--deep" -> deep = true
-            "--no-deep" -> deep = false
             "--yes", "-y" -> yes = true
-            "--apply" -> apply = true
-            "--plain", "--no-color" -> plain = true
-            "--no-notify" -> notify = false
+            "--no-cache" -> noCache = true
             "--all" -> includeSystem = true
-            "--verbose" -> Unit
             else -> {
                 if (arg.startsWith("-")) throw CliError("未知选项：$arg")
                 positionals += arg
@@ -467,24 +420,17 @@ private fun parse(args: List<String>): Options {
     }
     return Options(
         command = command,
-        adb = adb,
         serial = serial,
         output = output,
         packageName = packageName,
-        only = only,
         includeSystem = includeSystem,
-        showSensitive = showSensitive,
-        allModels = allModels,
         iosHost = iosHost,
         iosPort = iosPort,
         iosUser = iosUser,
         iosIdentity = iosIdentity,
         iosKnownHosts = iosKnownHosts,
-        deep = deep,
         yes = yes,
-        apply = apply,
-        plain = plain,
-        notify = notify,
+        noCache = noCache,
         positionals = positionals.drop(1),
     )
 }
@@ -514,17 +460,11 @@ private fun usage() {
 
           常用选项
             --serial <编号>                多台设备时指定一台
-            --pkg <包名>                   只扫一个应用（默认开启深度扫描）
-            --only <正则>                  按包名筛选
+            --pkg <包名>                   只扫一个应用
             --all                          全机排查（包含系统应用）
-            --deep | --no-deep             内容级分析开关
             --out <目录>                   输出目录，默认 lumen-out
-            --all-models                   展开全部非 LLM 模型证据
-            --show-sensitive               报告里显示提示词原文
+            --no-cache                     忽略本地缓存，强制重新扫描
             --yes                          跳过确认（脚本用）
-            --plain                        关闭颜色和动效
-            --no-notify                    扫描结束不发桌面通知
-            --adb <路径>                   指定 adb；iOS：--host --port --user --identity
 
           扫描默认只读，不执行第三方模型；只有 apply 和 rollback 会写设备，且都会先确认。
         """.trimIndent()

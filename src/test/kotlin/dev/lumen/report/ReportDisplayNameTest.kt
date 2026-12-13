@@ -1,10 +1,12 @@
 package dev.lumen.report
 
 import dev.lumen.AppScan
+import dev.lumen.Confidence
 import dev.lumen.DeviceInfo
+import dev.lumen.ModelArtifact
+import dev.lumen.ModelCategory
 import dev.lumen.PackageRecord
 import dev.lumen.RiskFinding
-import dev.lumen.RuntimeArtifact
 import dev.lumen.RiskLevel
 import java.nio.file.Files
 import kotlin.test.Test
@@ -17,7 +19,7 @@ class ReportDisplayNameTest {
         val app = AppScan(
             packageName = "com.taobao.taobao", versionCode = 1, uid = 10001, isSystem = false,
             installer = null, apkPaths = listOf("/data/app/base.apk"), displayName = "淘宝",
-            runtimeArtifacts = listOf(RuntimeArtifact("MNN", "APK", "lib/arm64-v8a/libmnn.so", "test")),
+            modelArtifacts = listOf(ModelArtifact("GGUF", ModelCategory.LLM, "APK", "assets/qwen.gguf", 1024, confidence = Confidence.OBSERVED)),
         )
         val files = ReportWriter.write(
             outputDir = dir,
@@ -25,8 +27,8 @@ class ReportDisplayNameTest {
             packages = listOf(PackageRecord("com.taobao.taobao", "/data/app/base.apk", 1, 10001, false)),
             scannedPackages = 1, failedPackages = emptySet(),
             apps = listOf(app),
-            risks = listOf(RiskFinding("com.taobao.taobao", RiskLevel.INFO, "t", "r", emptyList())),
-            warnings = emptyList(), showSensitive = false, showAllModels = true,
+            risks = listOf(RiskFinding("com.taobao.taobao", RiskLevel.REVIEW, "t", "r", emptyList())),
+            warnings = emptyList(),
         )
         val md = files.markdown.readText()
         assertTrue("**淘宝**" in md, "markdown should show the app name")

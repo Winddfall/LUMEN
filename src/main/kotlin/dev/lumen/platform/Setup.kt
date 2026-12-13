@@ -28,8 +28,8 @@ object LumenHome {
 }
 
 object Setup {
-    fun inspectAdb(adbOverride: String? = null): ToolStatus {
-        val adb = Platform.findAdb(adbOverride) ?: LumenHome.adb.takeIf { it.canExecute() }?.absolutePath
+    fun inspectAdb(): ToolStatus {
+        val adb = Platform.findAdb() ?: LumenHome.adb.takeIf { it.canExecute() }?.absolutePath
         return ToolStatus(
             name = "adb",
             purpose = "扫描 Android 设备",
@@ -67,7 +67,7 @@ object Setup {
             zip.delete()
             throw SetupException(
                 "下载 platform-tools 失败：${error.message ?: error::class.simpleName}",
-                "检查网络或代理后重试；也可以手动下载 $url ，解压后用 --adb 指定路径。",
+                "检查网络或代理后重试；也可以手动下载 $url 解压后将 adb 加入 PATH。",
             )
         }
         if (zip.length() < 1_000_000) {

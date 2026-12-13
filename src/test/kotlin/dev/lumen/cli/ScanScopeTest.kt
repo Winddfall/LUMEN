@@ -16,7 +16,7 @@ class ScanScopeTest {
 
     @Test
     fun `default scan selects third-party apps only and reports skipped system count`() {
-        val selection = selectScanPackages(sample, packageName = null, only = null, includeSystem = false)
+        val selection = selectScanPackages(sample, packageName = null, includeSystem = false)
         assertTrue(selection.thirdPartyOnly)
         assertEquals(2, selection.packages.size)
         assertEquals(2, selection.skippedSystemCount)
@@ -26,7 +26,7 @@ class ScanScopeTest {
 
     @Test
     fun `all flag includes system apps and updates scope count`() {
-        val selection = selectScanPackages(sample, packageName = null, only = null, includeSystem = true)
+        val selection = selectScanPackages(sample, packageName = null, includeSystem = true)
         assertFalse(selection.thirdPartyOnly)
         assertEquals(4, selection.packages.size)
         assertEquals(0, selection.skippedSystemCount)
@@ -34,14 +34,10 @@ class ScanScopeTest {
     }
 
     @Test
-    fun `explicit pkg or only regex still reaches system apps without --all`() {
-        val byPkg = selectScanPackages(sample, packageName = "com.vendor.ai", only = null, includeSystem = false)
+    fun `explicit pkg still reaches system apps without --all`() {
+        val byPkg = selectScanPackages(sample, packageName = "com.vendor.ai", includeSystem = false)
         assertFalse(byPkg.thirdPartyOnly)
         assertEquals(listOf("com.vendor.ai"), byPkg.packages.map { it.packageName })
         assertEquals("com.vendor.ai", formatScanScope(byPkg))
-
-        val byRegex = selectScanPackages(sample, packageName = null, only = Regex("com\\.vendor\\..*"), includeSystem = false)
-        assertFalse(byRegex.thirdPartyOnly)
-        assertEquals(listOf("com.vendor.ai"), byRegex.packages.map { it.packageName })
     }
 }

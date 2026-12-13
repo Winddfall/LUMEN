@@ -102,9 +102,7 @@ class IosScanner(private val ssh: IosRemote) {
     }
 
     fun scan(
-        includeSensitive: Boolean,
         packageName: String? = null,
-        packageRegex: Regex? = null,
         progress: (String) -> Unit = {},
     ): IosScanResult {
         val device = inspectDevice()
@@ -182,8 +180,7 @@ class IosScanner(private val ssh: IosRemote) {
         mergeSatellites(mutableApps, targeted = packageName != null)
         val filtered = mutableApps.values.filter { app ->
             !app.mergedInto &&
-                (packageName == null || app.identifier == packageName) &&
-                (packageRegex == null || packageRegex.matches(app.identifier))
+                (packageName == null || app.identifier == packageName)
         }
         var configReads = 0
         for (app in filtered) {
@@ -207,7 +204,6 @@ class IosScanner(private val ssh: IosRemote) {
                     path = path,
                     declaredSize = size,
                     content = result.output,
-                    includeSensitive = includeSensitive,
                 )?.let(app.configs::add)
             }
         }
@@ -217,7 +213,7 @@ class IosScanner(private val ssh: IosRemote) {
                 app.dataPaths.map { IosDeepScanner.Root(app.containerLabels[it] ?: "DATA", it) }
             if (roots.isEmpty()) continue
             progress("深度扫描 ${app.identifier}（${roots.size} 个容器）")
-            val deepResult = IosDeepScanner(ssh).scan(roots, includeSensitive) { progress("  $it") }
+            val deepResult = IosDeepScanner(ssh).scan(roots) { progress("  $it") }
             app.binaryEvidence += deepResult.binaryEvidence
             app.models += deepResult.models
             app.runtimes += deepResult.runtimes

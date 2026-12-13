@@ -15,7 +15,8 @@ import dev.lumen.adb.shellQuote
 import dev.lumen.android.DumpsysParser
 import dev.lumen.android.PackageInventory
 import dev.lumen.model.ApkContentAnalyzer
-import dev.lumen.model.ApkLabel
+import dev.lumen.model.ApkScanCache
+import dev.lumen.model.ApkStreamExtractor
 import dev.lumen.model.ConfigInspector
 import dev.lumen.model.ModelDetector
 import dev.lumen.risk.CapabilityAssessor
@@ -24,7 +25,12 @@ import java.nio.file.Files
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
+import java.util.concurrent.PriorityBlockingQueue
 import java.util.concurrent.Semaphore
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 data class ScanProgress(
     val completed: Int,
@@ -40,7 +46,10 @@ data class DeviceScanResult(
     val globalWarnings: List<String>,
 )
 
-class DeviceScanner(private val adb: Adb) {
+class DeviceScanner(
+    private val adb: Adb,
+    private val cache: ApkScanCache? = ApkScanCache(),
+) {
     fun canReadApkEntries(serial: String): Boolean =
         adb.shell(serial, "command -v unzip", timeoutSec = 15)
             .output
@@ -72,7 +81,7 @@ class DeviceScanner(private val adb: Adb) {
     fun scan(
         device: DeviceInfo,
         packages: List<PackageRecord>,
-        includeSensitive: Boolean,
+        useCache: Boolean = System.getenv("LUMEN_NO_CACHE") != "1",
         onProgress: (ScanProgress) -> Unit = {},
     ): DeviceScanResult {
         if (packages.isEmpty()) {
@@ -95,165 +104,411 @@ class DeviceScanner(private val adb: Adb) {
         val mutable = packages.associate { it.packageName to MutableAppScan(it) }.toMutableMap()
         val completed = linkedSetOf<String>()
         val failed = linkedSetOf<String>()
-        var done = 0
+        val activeCache = if (useCache) cache else null
 
-        try {
-            val targets = File(workDir, "targets.txt").apply {
-                writeText(packages.joinToString("\n", postfix = "\n") { "${it.packageName}\t${it.baseApkPath}" })
-            }
-            val script = File(workDir, "scan-models.sh").apply {
-                writeText(deviceScript(remoteList, remoteTemp))
-                setExecutable(true)
-            }
+        val pullDir = Files.createTempDirectory("lumen-apk-").toFile()
+        val workers = Runtime.getRuntime().availableProcessors().coerceIn(1, 8)
+        val pullWorkers = 4
+        val inFlightSlots = Semaphore((workers + 4).coerceAtLeast(6))
+        val puller = ThreadPoolExecutor(
+            pullWorkers,
+            pullWorkers,
+            0L,
+            TimeUnit.MILLISECONDS,
+            PriorityBlockingQueue(),
+        )
+        val analyzer = Executors.newFixedThreadPool(workers)
+        val entryPool = Executors.newFixedThreadPool(workers)
+        val pullSeq = AtomicLong(0L)
+        val packageFutures = linkedMapOf<String, List<CompletableFuture<ApkAnalysisOutcome>>>()
+        val finishedApps = AtomicInteger(0)
+        val progressLock = Any()
 
-            val pushedList = adb.push(device.serial, targets, remoteList)
-            val pushedScript = adb.push(device.serial, script, remoteScript)
-            if (!pushedList.ok || !pushedScript.ok) {
-                throw LumenDeviceException(
-                    "无法把只读扫描脚本推送到设备",
-                    "检查 /data/local/tmp 是否可写，或重新插拔 USB。",
+        fun reportDone(pkg: String) {
+            synchronized(progressLock) {
+                onProgress(ScanProgress(finishedApps.incrementAndGet(), packages.size, pkg, phase = "scan"))
+            }
+        }
+
+        fun submitPackage(state: MutableAppScan) {
+            val targetApks = state.apkPaths.filter { it !in state.skippedResourceApks }
+            if (targetApks.isEmpty()) {
+                packageFutures[state.packageName] = emptyList()
+                reportDone(state.packageName)
+                return
+            }
+            val futures = targetApks.mapIndexed { apkIndex, remote ->
+                val meta = state.apkMeta[remote]
+                val remoteSize = meta?.first
+                val cacheKey = ApkScanCache.Key(
+                    packageName = state.packageName,
+                    versionCode = state.versionCode,
+                    remotePath = remote,
+                    sizeBytes = remoteSize,
+                    mtimeSec = meta?.second,
                 )
-            }
+                val cached = activeCache?.get(cacheKey)
+                if (cached != null) {
+                    return@mapIndexed CompletableFuture.completedFuture<ApkAnalysisOutcome>(
+                        ApkAnalysisOutcome.Ok(
+                            displayName = cached.displayName,
+                            evidence = cached.evidence,
+                            models = cached.models,
+                            bytes = cached.bytes,
+                            files = cached.files,
+                            fromCache = true,
+                        )
+                    )
+                }
 
-            val execution = adb.execStreaming(
-                listOf("-s", device.serial, "shell", "sh $remoteScript"),
-                timeoutSec = 1_800,
-            ) { line ->
-                when {
-                    line.startsWith("K\t") -> {
-                        val parts = line.split('\t')
-                        if (parts.size >= 3) mutable[parts[1]]?.apkPaths?.add(parts[2])
-                    }
-                    line.startsWith("S\t") -> {
-                        val parts = line.split('\t')
-                        if (parts.size >= 3) mutable[parts[1]]?.skippedResourceApks?.add(parts[2])
-                    }
-                    line.startsWith("A\t") -> {
-                        val parts = line.split('\t')
-                        if (parts.size >= 5) {
-                            val app = mutable[parts[1]] ?: return@execStreaming
-                            app.apkPaths += parts[2]
-                            ModelDetector.fromApkEntry(
-                                apkPath = parts[2],
-                                entryPath = parts[4],
-                                sizeBytes = parts[3].toLongOrNull(),
-                            )?.let(app.models::add)
+                val local = File(pullDir, "${state.packageName}-$apkIndex.apk")
+                val resultFuture = CompletableFuture<ApkAnalysisOutcome>()
+                val priorityBytes = remoteSize ?: 0L
+                puller.execute(
+                    PrioritizedTask(priorityBytes, pullSeq.incrementAndGet()) {
+                        // Fast path for large APKs: stream only code/model/config entries over adb exec-out.
+                        if (remoteSize != null && remoteSize >= ApkStreamExtractor.STREAM_THRESHOLD_BYTES) {
+                            val streamed = try {
+                                ApkStreamExtractor.tryInspect(
+                                    adb = adb,
+                                    serial = device.serial,
+                                    remoteApk = remote,
+                                    remoteSize = remoteSize,
+                                )
+                            } catch (_: Exception) {
+                                null
+                            }
+                            if (streamed != null) {
+                                activeCache?.put(
+                                    cacheKey,
+                                    ApkScanCache.Entry(
+                                        displayName = streamed.displayName,
+                                        evidence = streamed.evidence,
+                                        models = streamed.models,
+                                        bytes = streamed.bytes,
+                                        files = streamed.files,
+                                    ),
+                                )
+                                resultFuture.complete(
+                                    ApkAnalysisOutcome.Ok(
+                                        displayName = streamed.displayName,
+                                        evidence = streamed.evidence,
+                                        models = streamed.models,
+                                        bytes = streamed.bytes,
+                                        files = streamed.files,
+                                        fromCache = false,
+                                        streamed = true,
+                                    )
+                                )
+                                return@PrioritizedTask
+                            }
                         }
-                    }
-                    line.startsWith("R\t") -> {
-                        val parts = line.split('\t')
-                        if (parts.size >= 4) {
-                            val app = mutable[parts[1]] ?: return@execStreaming
-                            app.apkPaths += parts[2]
-                            ModelDetector.runtimeFromApkEntry(parts[2], parts[3])?.let(app.runtimes::add)
+
+                        try {
+                            inFlightSlots.acquire()
+                        } catch (error: InterruptedException) {
+                            Thread.currentThread().interrupt()
+                            resultFuture.completeExceptionally(error)
+                            return@PrioritizedTask
                         }
-                    }
-                    line.startsWith("E\t") -> {
-                        val parts = line.split('\t')
-                        if (parts.size >= 4) {
-                            val app = mutable[parts[1]] ?: return@execStreaming
-                            ModelDetector.externalModel(parts[2], parts[3].toLongOrNull())
-                                ?.let(app.models::add)
-                        }
-                    }
-                    line.startsWith("C\t") -> {
-                        val parts = line.split('\t')
-                        if (parts.size >= 3) {
-                            val app = mutable[parts[1]] ?: return@execStreaming
-                            app.configCandidates[parts[2]] = parts.getOrNull(3)?.toLongOrNull()
-                        }
-                    }
-                    line.startsWith("W\t") -> {
-                        val parts = line.split('\t')
-                        if (parts.size >= 3) {
-                            mutable[parts[1]]?.weakClues?.add(
-                                WeakClue(
-                                    kind = "directory-name",
-                                    path = parts[2],
-                                    reason = "目录名称包含模型或意图关键词，但目录本身不能证明其中存在模型文件",
+                        val downloaded = try {
+                            adb.pull(device.serial, remote, local).ok && local.isFile
+                        } catch (error: Throwable) {
+                            local.delete()
+                            inFlightSlots.release()
+                            resultFuture.complete(
+                                ApkAnalysisOutcome.Warning(
+                                    "深度扫描无法拉取 APK：$remote（${error.message ?: error::class.simpleName}）"
                                 )
                             )
+                            return@PrioritizedTask
+                        }
+                        if (!downloaded) {
+                            local.delete()
+                            inFlightSlots.release()
+                            resultFuture.complete(ApkAnalysisOutcome.Warning("深度扫描无法拉取 APK：$remote"))
+                            return@PrioritizedTask
+                        }
+                        try {
+                            analyzer.submit {
+                                try {
+                                    val findings = ApkContentAnalyzer.inspect(
+                                        target = local,
+                                        parallelEntries = true,
+                                        entryExecutor = entryPool,
+                                    )
+                                    val label = remote.substringAfterLast('/')
+                                    val normalizedEvidence = findings.evidence.map {
+                                        it.copy(path = it.path.replaceFirst(local.name, label))
+                                    }
+                                    val normalizedModels = findings.models.map {
+                                        it.copy(path = it.path.replaceFirst(local.name, label))
+                                    }
+                                    activeCache?.put(
+                                        cacheKey,
+                                        ApkScanCache.Entry(
+                                            displayName = findings.displayName,
+                                            evidence = normalizedEvidence,
+                                            models = normalizedModels,
+                                            bytes = findings.bytes,
+                                            files = findings.files,
+                                        ),
+                                    )
+                                    resultFuture.complete(
+                                        ApkAnalysisOutcome.Ok(
+                                            displayName = findings.displayName,
+                                            evidence = normalizedEvidence,
+                                            models = normalizedModels,
+                                            bytes = findings.bytes,
+                                            files = findings.files,
+                                            fromCache = false,
+                                        )
+                                    )
+                                } catch (error: Exception) {
+                                    resultFuture.complete(
+                                        ApkAnalysisOutcome.Warning(
+                                            "深度扫描分析失败：$remote（${error.message ?: error::class.simpleName}）"
+                                        )
+                                    )
+                                } catch (error: Throwable) {
+                                    resultFuture.completeExceptionally(error)
+                                } finally {
+                                    local.delete()
+                                    inFlightSlots.release()
+                                }
+                            }
+                        } catch (error: Throwable) {
+                            local.delete()
+                            inFlightSlots.release()
+                            resultFuture.completeExceptionally(error)
                         }
                     }
-                    line.startsWith("F\t") -> {
-                        val parts = line.split('\t')
-                        if (parts.size >= 2) {
-                            val app = mutable[parts[1]]
-                            if (app != null) {
-                                app.warnings += parts.getOrNull(2) ?: "设备端扫描失败"
-                                failed += parts[1]
+                )
+                resultFuture
+            }
+            packageFutures[state.packageName] = futures
+            CompletableFuture.allOf(*futures.toTypedArray()).whenComplete { _, _ ->
+                reportDone(state.packageName)
+            }
+        }
+
+        try {
+            try {
+                val targets = File(workDir, "targets.txt").apply {
+                    writeText(packages.joinToString("\n", postfix = "\n") { "${it.packageName}\t${it.baseApkPath}" })
+                }
+                val script = File(workDir, "scan-models.sh").apply {
+                    writeText(deviceScript(remoteList, remoteTemp))
+                    setExecutable(true)
+                }
+
+                val pushedList = adb.push(device.serial, targets, remoteList)
+                val pushedScript = adb.push(device.serial, script, remoteScript)
+                if (!pushedList.ok || !pushedScript.ok) {
+                    throw LumenDeviceException(
+                        "无法把只读扫描脚本推送到设备",
+                        "检查 /data/local/tmp 是否可写，或重新插拔 USB。",
+                    )
+                }
+
+                val execution = adb.execStreaming(
+                    listOf("-s", device.serial, "shell", "sh $remoteScript"),
+                    timeoutSec = 1_800,
+                ) { line ->
+                    when {
+                        line.startsWith("K\t") -> {
+                            val parts = line.split('\t')
+                            if (parts.size >= 3) {
+                                val app = mutable[parts[1]]
+                                if (app != null) {
+                                    app.apkPaths += parts[2]
+                                    if (parts.size >= 5) {
+                                        app.apkMeta[parts[2]] = parts[3].toLongOrNull() to parts[4].toLongOrNull()
+                                    }
+                                }
+                            }
+                        }
+                        line.startsWith("S\t") -> {
+                            val parts = line.split('\t')
+                            if (parts.size >= 3) mutable[parts[1]]?.skippedResourceApks?.add(parts[2])
+                        }
+                        line.startsWith("A\t") -> {
+                            val parts = line.split('\t')
+                            if (parts.size >= 5) {
+                                val app = mutable[parts[1]] ?: return@execStreaming
+                                app.apkPaths += parts[2]
+                                ModelDetector.fromApkEntry(
+                                    apkPath = parts[2],
+                                    entryPath = parts[4],
+                                    sizeBytes = parts[3].toLongOrNull(),
+                                )?.let(app.models::add)
+                            }
+                        }
+                        line.startsWith("R\t") -> {
+                            val parts = line.split('\t')
+                            if (parts.size >= 4) {
+                                val app = mutable[parts[1]] ?: return@execStreaming
+                                app.apkPaths += parts[2]
+                                ModelDetector.runtimeFromApkEntry(parts[2], parts[3])?.let(app.runtimes::add)
+                            }
+                        }
+                        line.startsWith("E\t") -> {
+                            val parts = line.split('\t')
+                            if (parts.size >= 4) {
+                                val app = mutable[parts[1]] ?: return@execStreaming
+                                ModelDetector.externalModel(parts[2], parts[3].toLongOrNull())
+                                    ?.let(app.models::add)
+                            }
+                        }
+                        line.startsWith("C\t") -> {
+                            val parts = line.split('\t')
+                            if (parts.size >= 3) {
+                                val app = mutable[parts[1]] ?: return@execStreaming
+                                app.configCandidates[parts[2]] = parts.getOrNull(3)?.toLongOrNull()
+                            }
+                        }
+                        line.startsWith("W\t") -> {
+                            val parts = line.split('\t')
+                            if (parts.size >= 3) {
+                                mutable[parts[1]]?.weakClues?.add(
+                                    WeakClue(
+                                        kind = "directory-name",
+                                        path = parts[2],
+                                        reason = "目录名称包含模型或意图关键词，但目录本身不能证明其中存在模型文件",
+                                    )
+                                )
+                            }
+                        }
+                        line.startsWith("F\t") -> {
+                            val parts = line.split('\t')
+                            if (parts.size >= 2) {
+                                val app = mutable[parts[1]]
+                                if (app != null) {
+                                    app.warnings += parts.getOrNull(2) ?: "设备端扫描失败"
+                                    failed += parts[1]
+                                }
+                            }
+                        }
+                        line.startsWith("D\t") -> {
+                            val pkg = line.split('\t').getOrNull(1) ?: return@execStreaming
+                            if (completed.add(pkg)) {
+                                mutable[pkg]?.let(::submitPackage)
                             }
                         }
                     }
-                    line.startsWith("D\t") -> {
-                        val pkg = line.split('\t').getOrNull(1) ?: return@execStreaming
-                        completed += pkg
-                        done++
-                        onProgress(ScanProgress(done, packages.size, pkg))
-                    }
+                }
+                if (!execution.ok) {
+                    warnings += "设备端扫描提前结束（exit ${execution.code}${if (execution.timedOut) ", timeout" else ""}）"
+                }
+            } finally {
+                workDir.deleteRecursively()
+                adb.shell(
+                    device.serial,
+                    "rm -f ${shellQuote(remoteList)} ${shellQuote(remoteScript)} ${shellQuote(remoteTemp)} " +
+                        "${shellQuote("$remoteTemp.0")} ${shellQuote("$remoteTemp.1")} " +
+                        "${shellQuote("$remoteTemp.2")} ${shellQuote("$remoteTemp.3")}",
+                    timeoutSec = 30,
+                )
+            }
+
+            val missing = packages.map { it.packageName }.toSet() - completed
+            failed += missing
+            packages.filter { it.packageName in missing }.forEach { pkg ->
+                mutable[pkg.packageName]?.warnings?.add("设备端没有返回扫描完成标记")
+                reportDone(pkg.packageName)
+            }
+
+            val configRequests = mutableListOf<Triple<MutableAppScan, String, Long?>>()
+            for ((_, state) in mutable) {
+                for ((path, size) in state.configCandidates) {
+                    if (configRequests.size >= MAX_CONFIG_READS || (size ?: 0L) > MAX_CONFIG_BYTES) continue
+                    configRequests += Triple(state, path, size)
                 }
             }
-            if (!execution.ok) {
-                warnings += "设备端扫描提前结束（exit ${execution.code}${if (execution.timedOut) ", timeout" else ""}）"
+            val configReads = configRequests.size
+            if (configRequests.isNotEmpty()) {
+                readConfigCandidatesBatch(device.serial, configRequests, nonce)
             }
-        } catch (error: Throwable) {
-            dumpsysExecutor.shutdownNow()
-            throw error
-        } finally {
-            workDir.deleteRecursively()
-            adb.shell(
-                device.serial,
-                "rm -f ${shellQuote(remoteList)} ${shellQuote(remoteScript)} ${shellQuote(remoteTemp)} " +
-                    "${shellQuote("$remoteTemp.0")} ${shellQuote("$remoteTemp.1")} " +
-                    "${shellQuote("$remoteTemp.2")} ${shellQuote("$remoteTemp.3")}",
-                timeoutSec = 30,
-            )
-        }
 
-        val missing = packages.map { it.packageName }.toSet() - completed
-        failed += missing
-        packages.filter { it.packageName in missing }.forEach { pkg ->
-            mutable[pkg.packageName]?.warnings?.add("设备端没有返回扫描完成标记")
-        }
-
-        val configRequests = mutableListOf<Triple<MutableAppScan, String, Long?>>()
-        for ((_, state) in mutable) {
-            for ((path, size) in state.configCandidates) {
-                if (configRequests.size >= MAX_CONFIG_READS || (size ?: 0L) > MAX_CONFIG_BYTES) continue
-                configRequests += Triple(state, path, size)
+            val (dumpOk, metadata) = try {
+                dumpsysFuture.get()
+            } catch (error: ExecutionException) {
+                false to emptyMap()
             }
-        }
-        val configReads = configRequests.size
-        if (configRequests.isNotEmpty()) {
-            readConfigCandidatesBatch(device.serial, configRequests, includeSensitive, nonce)
-        }
+            if (!dumpOk) warnings += "dumpsys package 读取失败，权限和后台能力信息可能缺失"
 
-        val (dumpOk, metadata) = try {
-            dumpsysFuture.get()
-        } catch (error: ExecutionException) {
-            false to emptyMap()
+            for ((packageName, state) in mutable) {
+                val meta = metadata[packageName]
+                val manifestPermissions = meta?.permissions.orEmpty()
+                val background = manifestPermissions
+                    .filter { it in BACKGROUND_PERMISSIONS }
+                    .map { BackgroundCapability(BACKGROUND_PERMISSIONS.getValue(it), it) }
+
+                state.background += background
+                state.permissions += manifestPermissions
+                state.installer = meta?.installer
+                state.sharedUser = meta?.sharedUser
+                if (state.versionCode == null) state.versionCode = meta?.versionCode
+                if (state.uid == null) state.uid = meta?.appId?.toLongOrNull()
+
+                val futures = packageFutures[packageName].orEmpty()
+                var bytes = 0L
+                var files = 0
+                var pulled = 0
+                var streamedCount = 0
+                var cachedHits = 0
+                for (future in futures) {
+                    val outcome = try {
+                        future.get()
+                    } catch (error: ExecutionException) {
+                        throw error.cause ?: error
+                    }
+                    when (outcome) {
+                        is ApkAnalysisOutcome.Warning -> state.warnings += outcome.message
+                        is ApkAnalysisOutcome.Ok -> {
+                            if (state.displayName == null) state.displayName = outcome.displayName
+                            state.binaryEvidence += outcome.evidence
+                            state.models += outcome.models
+                            bytes += outcome.bytes
+                            files += outcome.files
+                            when {
+                                outcome.fromCache -> cachedHits++
+                                outcome.streamed -> streamedCount++
+                                else -> pulled++
+                            }
+                        }
+                    }
+                }
+                if (pulled > 0 || streamedCount > 0 || cachedHits > 0) {
+                    val parts = buildList {
+                        if (pulled > 0) add("拉取 $pulled 个 APK")
+                        if (streamedCount > 0) add("流式裁剪 $streamedCount 个大 APK")
+                        if (cachedHits > 0) add("复用本地缓存 $cachedHits 个 APK")
+                    }
+                    val skippedNote = if (state.skippedResourceApks.isNotEmpty()) {
+                        "；已跳过 ${state.skippedResourceApks.size} 个纯资源 split APK"
+                    } else ""
+                    state.coverage = ScanCoverage(
+                        binariesScanned = files,
+                        binaryBytes = bytes,
+                        notes = listOf("深度扫描：已${parts.joinToString("、")}并分析 dex、原生库和资源内容$skippedNote；未读取 /data/data 私有目录"),
+                    )
+                }
+            }
+
+            if (completed.isNotEmpty()) {
+                warnings += "深度扫描只分析 APK 内容，不能证明运行时下发的权重是否存在"
+            }
+            if (configReads >= MAX_CONFIG_READS) {
+                warnings += "配置读取达到上限 $MAX_CONFIG_READS，部分线索未检查"
+            }
         } finally {
             dumpsysExecutor.shutdownNow()
+            puller.shutdownNow()
+            analyzer.shutdownNow()
+            entryPool.shutdownNow()
+            pullDir.deleteRecursively()
         }
-        if (!dumpOk) warnings += "dumpsys package 读取失败，权限和后台能力信息可能缺失"
-
-        for ((packageName, state) in mutable) {
-            val meta = metadata[packageName]
-            val manifestPermissions = meta?.permissions.orEmpty()
-            val background = manifestPermissions
-                .filter { it in BACKGROUND_PERMISSIONS }
-                .map { BackgroundCapability(BACKGROUND_PERMISSIONS.getValue(it), it) }
-
-            state.background += background
-            state.permissions += manifestPermissions
-            state.installer = meta?.installer
-            state.sharedUser = meta?.sharedUser
-            if (state.versionCode == null) state.versionCode = meta?.versionCode
-            if (state.uid == null) state.uid = meta?.appId?.toLongOrNull()
-        }
-
-        // Every scan reads APK contents; the name-only pass only collects candidates on the device.
-        deepScanApks(device, mutable.values.filter { it.packageName in completed }, includeSensitive, warnings, onProgress)
 
         val apps = mutable.values
             .map(MutableAppScan::toImmutable)
@@ -273,9 +528,6 @@ class DeviceScanner(private val adb: Adb) {
                     .thenBy { it.packageName }
             )
 
-        if (configReads >= MAX_CONFIG_READS) {
-            warnings += "配置读取达到上限 $MAX_CONFIG_READS，部分线索未检查"
-        }
         return DeviceScanResult(apps, completed, failed, warnings)
     }
 
@@ -287,6 +539,7 @@ class DeviceScanner(private val adb: Adb) {
         var sharedUser: String? = null,
         var installer: String? = null,
         val apkPaths: LinkedHashSet<String> = linkedSetOf(),
+        val apkMeta: LinkedHashMap<String, Pair<Long?, Long?>> = linkedMapOf(),
         val skippedResourceApks: LinkedHashSet<String> = linkedSetOf(),
         val permissions: LinkedHashSet<String> = linkedSetOf(),
         val models: MutableList<ModelArtifact> = mutableListOf(),
@@ -330,152 +583,35 @@ class DeviceScanner(private val adb: Adb) {
 
     private sealed class ApkAnalysisOutcome {
         data class Ok(
-            val label: String,
-            val localName: String,
             val displayName: String?,
-            val findings: ApkContentAnalyzer.Findings,
+            val evidence: List<BinaryEvidence>,
+            val models: List<ModelArtifact>,
+            val bytes: Long,
+            val files: Int,
+            val fromCache: Boolean,
+            val streamed: Boolean = false,
         ) : ApkAnalysisOutcome()
 
         data class Warning(val message: String) : ApkAnalysisOutcome()
     }
 
-    private fun deepScanApks(
-        device: DeviceInfo,
-        states: List<MutableAppScan>,
-        includeSensitive: Boolean,
-        warnings: MutableList<String>,
-        onProgress: (ScanProgress) -> Unit,
-    ) {
-        val pullDir = Files.createTempDirectory("lumen-apk-").toFile()
-        val totalApks = states.sumOf { state -> state.apkPaths.count { it !in state.skippedResourceApks } }
-        val workers = Runtime.getRuntime().availableProcessors().coerceIn(1, 8)
-        val parallelEntries = totalApks <= 1
-        val maxInFlight = (workers + 2).coerceAtLeast(2)
-        val inFlightSlots = Semaphore(maxInFlight)
+    /** Longest-Processing-Time-first task: pulls largest APKs first to eliminate tail latency. */
+    private class PrioritizedTask(
+        private val sizeBytes: Long,
+        private val sequence: Long,
+        private val action: () -> Unit,
+    ) : Runnable, Comparable<PrioritizedTask> {
+        override fun run() = action()
 
-        val puller = Executors.newSingleThreadExecutor()
-        val analyzer = Executors.newFixedThreadPool(workers)
-        try {
-            val stateJobs = states.map { state ->
-                val targetApks = state.apkPaths.filter { it !in state.skippedResourceApks }
-                val futures = targetApks.mapIndexed { apkIndex, remote ->
-                    val local = File(pullDir, "${state.packageName}-$apkIndex.apk")
-                    val resultFuture = CompletableFuture<ApkAnalysisOutcome>()
-                    puller.submit {
-                        try {
-                            inFlightSlots.acquire()
-                        } catch (error: InterruptedException) {
-                            Thread.currentThread().interrupt()
-                            resultFuture.completeExceptionally(error)
-                            return@submit
-                        }
-                        val downloaded = try {
-                            adb.pull(device.serial, remote, local).ok && local.isFile
-                        } catch (error: Throwable) {
-                            local.delete()
-                            inFlightSlots.release()
-                            resultFuture.complete(
-                                ApkAnalysisOutcome.Warning(
-                                    "深度扫描无法拉取 APK：$remote（${error.message ?: error::class.simpleName}）"
-                                )
-                            )
-                            return@submit
-                        }
-                        if (!downloaded) {
-                            local.delete()
-                            inFlightSlots.release()
-                            resultFuture.complete(ApkAnalysisOutcome.Warning("深度扫描无法拉取 APK：$remote"))
-                            return@submit
-                        }
-                        try {
-                            analyzer.submit {
-                                try {
-                                    val displayName = ApkLabel.read(local)
-                                    val findings = ApkContentAnalyzer.inspect(
-                                        local,
-                                        includeSensitive,
-                                        parallelEntries = parallelEntries,
-                                    )
-                                    resultFuture.complete(
-                                        ApkAnalysisOutcome.Ok(
-                                            label = remote.substringAfterLast('/'),
-                                            localName = local.name,
-                                            displayName = displayName,
-                                            findings = findings,
-                                        )
-                                    )
-                                } catch (error: Exception) {
-                                    resultFuture.complete(
-                                        ApkAnalysisOutcome.Warning(
-                                            "深度扫描分析失败：$remote（${error.message ?: error::class.simpleName}）"
-                                        )
-                                    )
-                                } catch (error: Throwable) {
-                                    resultFuture.completeExceptionally(error)
-                                } finally {
-                                    local.delete()
-                                    inFlightSlots.release()
-                                }
-                            }
-                        } catch (error: Throwable) {
-                            local.delete()
-                            inFlightSlots.release()
-                            resultFuture.completeExceptionally(error)
-                        }
-                    }
-                    resultFuture
-                }
-                state to futures
-            }
-
-            stateJobs.forEachIndexed { index, (state, futures) ->
-                var bytes = 0L
-                var files = 0
-                var pulled = 0
-                for (future in futures) {
-                    val outcome = try {
-                        future.get()
-                    } catch (error: ExecutionException) {
-                        throw error.cause ?: error
-                    }
-                    when (outcome) {
-                        is ApkAnalysisOutcome.Warning -> state.warnings += outcome.message
-                        is ApkAnalysisOutcome.Ok -> {
-                            if (state.displayName == null) state.displayName = outcome.displayName
-                            state.binaryEvidence += outcome.findings.evidence.map {
-                                it.copy(path = it.path.replaceFirst(outcome.localName, outcome.label))
-                            }
-                            state.models += outcome.findings.models
-                            bytes += outcome.findings.bytes
-                            files += outcome.findings.files
-                            pulled++
-                        }
-                    }
-                }
-                if (pulled > 0) {
-                    val skippedNote = if (state.skippedResourceApks.isNotEmpty()) {
-                        "；已跳过 ${state.skippedResourceApks.size} 个纯资源 split APK"
-                    } else ""
-                    state.coverage = ScanCoverage(
-                        binariesScanned = files,
-                        binaryBytes = bytes,
-                        notes = listOf("深度扫描：已拉取 $pulled 个 APK 并分析 dex、原生库和资源内容$skippedNote；未读取 /data/data 私有目录"),
-                    )
-                }
-                onProgress(ScanProgress(index + 1, states.size, state.packageName, phase = "deep"))
-            }
-        } finally {
-            puller.shutdownNow()
-            analyzer.shutdownNow()
-            pullDir.deleteRecursively()
+        override fun compareTo(other: PrioritizedTask): Int {
+            val bySize = other.sizeBytes.compareTo(this.sizeBytes)
+            return if (bySize != 0) bySize else this.sequence.compareTo(other.sequence)
         }
-        if (states.isNotEmpty()) warnings += "深度扫描只分析 APK 内容，不能证明运行时下发的权重是否存在"
     }
 
     private fun readConfigCandidatesBatch(
         serial: String,
         requests: List<Triple<MutableAppScan, String, Long?>>,
-        includeSensitive: Boolean,
         nonce: String,
     ) {
         val workDir = Files.createTempDirectory("lumen-cfg-").toFile()
@@ -531,7 +667,6 @@ class DeviceScanner(private val adb: Adb) {
                                 path = path,
                                 declaredSize = size,
                                 content = buffer.toString(),
-                                includeSensitive = includeSensitive,
                             )?.let(state.configs::add)
                         }
                         buffer.setLength(0)
@@ -632,7 +767,12 @@ class DeviceScanner(private val adb: Adb) {
             IFS="${'$'}old_ifs"
             [ -z "${'$'}apk" ] && continue
             found=1
-            printf 'K\t%s\t%s\n' "${'$'}pkg" "${'$'}apk"
+            apk_meta=${'$'}(stat -c '%s	%Y' -- "${'$'}apk" 2>/dev/null || echo '')
+            if [ -n "${'$'}apk_meta" ]; then
+              printf 'K\t%s\t%s\t%s\n' "${'$'}pkg" "${'$'}apk" "${'$'}apk_meta"
+            else
+              printf 'K\t%s\t%s\n' "${'$'}pkg" "${'$'}apk"
+            fi
             if ! unzip -l "${'$'}apk" > "${'$'}tmp" 2>/dev/null; then
               printf 'F\t%s\t%s\n' "${'$'}pkg" "cannot list APK: ${'$'}apk"
               continue

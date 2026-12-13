@@ -90,7 +90,6 @@ class IosDeepScannerTest {
         )
         val result = IosDeepScanner(device).scan(
             listOf(IosDeepScanner.Root("BUNDLE", bundle), IosDeepScanner.Root("DATA", data)),
-            includeSensitive = false,
         )
 
         assertEquals(1, result.coverage.binariesScanned)
@@ -126,7 +125,6 @@ class IosDeepScannerTest {
         )
         val result = IosDeepScanner(device).scan(
             listOf(IosDeepScanner.Root("BUNDLE", bundle), IosDeepScanner.Root("DATA", data)),
-            includeSensitive = false,
         )
 
         val archive = result.models.single { it.format == "压缩包内模型" }
@@ -151,7 +149,7 @@ class IosDeepScannerTest {
     @Test
     fun `device scripts pass posix shell syntax check`() {
         val device = FakeDevice(mapOf("$data/a b'c.json" to "{}".toByteArray()), emptySet())
-        IosDeepScanner(device).scan(listOf(IosDeepScanner.Root("DATA", data)), includeSensitive = false)
+        IosDeepScanner(device).scan(listOf(IosDeepScanner.Root("DATA", data)))
         assertTrue(device.scripts.size >= 2)
         device.scripts.forEach { script ->
             val file = Files.createTempFile("lumen-deep-", ".sh").toFile()

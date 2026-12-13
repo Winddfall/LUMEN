@@ -30,7 +30,7 @@ class ReportRoundTripTest {
             packages = emptyList(), scannedPackages = 1, failedPackages = emptySet(),
             apps = listOf(app),
             risks = listOf(RiskFinding("com.example", RiskLevel.REVIEW, "t", "r", listOf("e"))),
-            warnings = emptyList(), showSensitive = false,
+            warnings = emptyList(),
         )
 
         val back = Gson().fromJson(files.json.readText(), ScanReport::class.java)

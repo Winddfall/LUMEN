@@ -17,9 +17,8 @@ object Ui {
         System.getenv("COLORTERM")?.contains("truecolor", true) == true ||
             System.getenv("TERM")?.contains("direct", true) == true
 
-    var forcePlain = false
-    private val color get() = tty && !forcePlain
-    private val glyphs get() = unicode && !forcePlain
+    private val color get() = tty
+    private val glyphs get() = unicode
     private val bannerGlyphs get() = color && (unicode || System.getenv("TERM_PROGRAM") == "Apple_Terminal")
 
     /** Keep the existing override for logo decoration. */
@@ -39,7 +38,7 @@ object Ui {
     val bad get() = red(if (glyphs) "✗" else "x")
     private val dot get() = if (glyphs) "·" else "-"
 
-    /** Animation is for a person at a terminal: off when piped, with --plain, or with LUMEN_NO_ANIM=1. */
+    /** Animation is for a person at a terminal: off when piped or with LUMEN_NO_ANIM=1. */
     private val animate get() = bannerGlyphs && System.getenv("LUMEN_NO_ANIM") == null
     private const val FRAME_MS = 32L
     private var shown = false
@@ -145,7 +144,7 @@ object Ui {
             CapabilityStage.PROVISIONED to "下发",
             CapabilityStage.WEIGHTS_ON_DISK to "权重",
         )
-        val sep = "    "
+        val sep = " "
         return steps.joinToString(sep) { (s, name) ->
             if (stage.rank >= s.rank) amber((if (glyphs) "●" else "*") + name)
             else dim((if (glyphs) "○" else "-") + name)
@@ -345,7 +344,7 @@ object Ui {
         private val columns = terminalColumns()
         // Package names moved out of the live line, so the track can use most of the width.
         private val width = (columns - 34).coerceIn(12, 60)
-        private val live = tty && !forcePlain
+        private val live = tty
         private var printed = -1
         private val samples = ArrayDeque<Pair<Long, Int>>()
         private var lastEta: Int? = null

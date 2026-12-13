@@ -29,7 +29,6 @@ class ConfigInspectorTest {
             path = "/cache/llm_intention_timing.json",
             declaredSize = json.length.toLong(),
             content = json,
-            includeSensitive = false,
         )
 
         val artifact = assertNotNull(result)
@@ -37,24 +36,7 @@ class ConfigInspectorTest {
         assertFalse(artifact.referencesModel)
         assertTrue(artifact.embeddedModel)
         assertEquals(1, artifact.promptFields.size)
-        assertNull(artifact.promptFields.single().revealedText)
         assertEquals(44, artifact.promptFields.single().valueLength)
-    }
-
-    @Test
-    fun `prompt preview is only present with explicit opt in`() {
-        val prompt = "private prompt ".repeat(30).trim()
-        val json = """{"systemPrompt":"$prompt"}"""
-
-        val result = ConfigInspector.inspect(
-            container = "external-storage",
-            path = "/cache/model.json",
-            declaredSize = json.length.toLong(),
-            content = json,
-            includeSensitive = true,
-        )
-
-        assertEquals(prompt, result?.promptFields?.single()?.revealedText)
     }
 
     @Test
@@ -64,7 +46,6 @@ class ConfigInspectorTest {
             path = "/cache/model_info.json",
             declaredSize = 200,
             content = """{"model_version":"v3","feature_flags":[]}""",
-            includeSensitive = false,
         )
 
         assertNull(result)
@@ -79,7 +60,6 @@ class ConfigInspectorTest {
             path = "/cache/config.json",
             declaredSize = json.length.toLong(),
             content = json,
-            includeSensitive = false,
         )
 
         val artifact = assertNotNull(result)

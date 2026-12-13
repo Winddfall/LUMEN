@@ -16,7 +16,7 @@ import java.io.File
 import java.time.OffsetDateTime
 
 private fun connectedExecutor(options: Options): Pair<Executor, String> {
-    val adbPath = Platform.findAdb(options.adb)
+    val adbPath = Platform.findAdb()
         ?: throw CliError("没有找到 adb", "运行 lumen setup 自动安装。")
     val adb = Adb(adbPath)
     val inspector = DeviceInspector(adb)
@@ -26,7 +26,6 @@ private fun connectedExecutor(options: Options): Pair<Executor, String> {
 
 /** `lumen plan [扫描目录]` : read a previous scan and write plan.json/plan.txt. Never touches the phone. */
 internal fun planCommand(options: Options) {
-    Ui.forcePlain = options.plain
     Ui.banner(TOOL_VERSION)
     val dir = File(options.positionals.firstOrNull() ?: options.output.path)
     val reportFile = if (dir.isDirectory) File(dir, "report.json") else dir
@@ -96,7 +95,6 @@ internal fun printPlan(plan: RemediationPlan) {
 
 /** `lumen apply [目录]` : execute a saved plan after confirmation, verify each change, write rollback files. */
 internal fun applyCommand(options: Options) {
-    Ui.forcePlain = options.plain
     Ui.banner(TOOL_VERSION)
     val dir = File(options.positionals.firstOrNull() ?: options.output.path)
     val plan = try {
@@ -148,7 +146,6 @@ internal fun applyCommand(options: Options) {
 
 /** `lumen rollback [目录]` : restore every entry that was actually applied, then re-read to prove it. */
 internal fun rollbackCommand(options: Options) {
-    Ui.forcePlain = options.plain
     Ui.banner(TOOL_VERSION)
     val dir = File(options.positionals.firstOrNull() ?: options.output.path)
     val file = try {
@@ -180,7 +177,7 @@ internal fun rollbackCommand(options: Options) {
 }
 
 private fun lookupApp(options: Options, packageName: String): dev.lumen.AppScan {
-    val adbPath = Platform.findAdb(options.adb)
+    val adbPath = Platform.findAdb()
         ?: throw CliError("报告里没有 $packageName，且找不到 adb 去手机上查", "运行 lumen setup 自动安装，或先对它做一次 lumen scan --pkg $packageName。")
     val adb = Adb(adbPath)
     val inspector = DeviceInspector(adb)

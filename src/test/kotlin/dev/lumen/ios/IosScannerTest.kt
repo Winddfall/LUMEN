@@ -47,7 +47,7 @@ class IosScannerTest {
             }
         }
 
-        val result = IosScanner(remote).scan(includeSensitive = false)
+        val result = IosScanner(remote).scan()
 
         assertEquals("iOS", result.device.platform)
         assertEquals("iPad7,11", result.device.model)
@@ -61,7 +61,6 @@ class IosScannerTest {
         assertTrue(app.weakClues.any { it.path.endsWith("/MNNRTModels") })
         assertEquals(1, app.configArtifacts.size)
         assertEquals(1, app.configArtifacts.single().promptFields.size)
-        assertEquals(null, app.configArtifacts.single().promptFields.single().revealedText)
     }
 
     @Test
@@ -150,12 +149,11 @@ class IosScannerTest {
             }
         }
 
-        val result = IosScanner(remote).scan(includeSensitive = false, packageName = pkg)
+        val result = IosScanner(remote).scan(packageName = pkg)
         val app = result.apps.single()
 
         assertTrue(sawPlistConversion)
         assertTrue(app.hasLlmEvidence)
         assertEquals(1, app.configArtifacts.size)
-        assertEquals(null, app.configArtifacts.single().promptFields.single().revealedText)
     }
 }

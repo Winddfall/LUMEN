@@ -24,18 +24,33 @@ object ApkLabel {
     private const val FLAG_COMPLEX = 0x0001
 
     fun read(apk: File): String? = try {
-        ZipFile(apk).use { zip ->
-            val manifest = zip.getEntry("AndroidManifest.xml") ?: return null
-            val axml = zip.getInputStream(manifest).readBytes()
-            val label = manifestLabel(axml) ?: return null
-            when {
-                label.text != null -> label.text
-                label.resourceId != 0 -> zip.getEntry("resources.arsc")?.let { entry ->
-                    resolveString(zip.getInputStream(entry).readBytes(), label.resourceId)
-                }
-                else -> null
-            }?.trim()?.takeIf { it.isNotEmpty() }
-        }
+        ZipFile(apk).use(::read)
+    } catch (_: Exception) {
+        null
+    }
+
+    fun read(zip: ZipFile): String? = try {
+        val manifest = zip.getEntry("AndroidManifest.xml") ?: return null
+        val axml = zip.getInputStream(manifest).readBytes()
+        val label = manifestLabel(axml) ?: return null
+        when {
+            label.text != null -> label.text
+            label.resourceId != 0 -> zip.getEntry("resources.arsc")?.let { entry ->
+                resolveString(zip.getInputStream(entry).readBytes(), label.resourceId)
+            }
+            else -> null
+        }?.trim()?.takeIf { it.isNotEmpty() }
+    } catch (_: Exception) {
+        null
+    }
+
+    fun read(manifestBytes: ByteArray, arscBytes: ByteArray?): String? = try {
+        val label = manifestLabel(manifestBytes) ?: return null
+        when {
+            label.text != null -> label.text
+            label.resourceId != 0 && arscBytes != null -> resolveString(arscBytes, label.resourceId)
+            else -> null
+        }?.trim()?.takeIf { it.isNotEmpty() }
     } catch (_: Exception) {
         null
     }
