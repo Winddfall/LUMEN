@@ -160,7 +160,6 @@ private fun renderConnectSteps(box: Ui.Box) {
         "插线并允许调试",
         listOf(
         "手机弹窗出现后，勾选「一律允许使用这台计算机进行调试」，再点「允许」。",
-        "如果弹出「USB已连接」，点击「管理文件」。"
         ),
     )
     box.line()
