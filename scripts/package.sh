@@ -42,18 +42,56 @@ cp README.md LICENSE THIRD_PARTY_NOTICES.md "$OUT/" 2>/dev/null || true
 
 cat > "$OUT/install.sh" <<'INSTALL'
 #!/bin/sh
-# Puts `lumen` on your PATH by symlinking into ~/.local/bin (no sudo).
+# One-stop installer: symlinks `lumen` into ~/.local/bin (no sudo) and ensures PATH is configured.
 set -eu
 HERE="$(cd "$(dirname "$0")" && pwd)"
 mkdir -p "$HOME/.local/bin"
 ln -sf "$HERE/bin/lumen" "$HOME/.local/bin/lumen"
-echo "已链接：$HOME/.local/bin/lumen"
+echo "已安装：$HOME/.local/bin/lumen"
+
 case ":$PATH:" in
-  *":$HOME/.local/bin:"*) echo "现在可以直接运行：lumen setup" ;;
-  *) echo "~/.local/bin 还不在 PATH 里，执行：  echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.zshrc && exec zsh" ;;
+  *":$HOME/.local/bin:"*)
+    echo "现在可以直接运行：lumen（进入交互向导）"
+    ;;
+  *)
+    RC="$HOME/.zshrc"
+    [ -n "${BASH_VERSION:-}" ] && [ ! -f "$HOME/.zshrc" ] && RC="$HOME/.bashrc"
+    LINE='export PATH="$HOME/.local/bin:$PATH"'
+    if [ -f "$RC" ] && grep -Fq "$LINE" "$RC"; then
+      echo "PATH 已写入 $RC，重开终端后运行：lumen"
+    else
+      printf '\n%s\n' "$LINE" >> "$RC"
+      echo "已将 ~/.local/bin 自动写入 $RC，执行以下命令立即生效："
+      echo "  source $RC && lumen"
+    fi
+    ;;
 esac
 INSTALL
 chmod +x "$OUT/install.sh"
+
+if [ "$OS" = "darwin" ]; then
+  cat > "$OUT/Start LUMEN.command" <<'LAUNCH_CMD'
+#!/bin/sh
+HERE="$(cd "$(dirname "$0")" && pwd)"
+cd "$HERE"
+"$HERE/bin/lumen"
+echo
+printf "按回车键关闭窗口..."
+read -r _
+LAUNCH_CMD
+  chmod +x "$OUT/Start LUMEN.command"
+else
+  cat > "$OUT/Start-LUMEN.sh" <<'LAUNCH_SH'
+#!/bin/sh
+HERE="$(cd "$(dirname "$0")" && pwd)"
+cd "$HERE"
+"$HERE/bin/lumen"
+echo
+printf "按回车键退出..."
+read -r _
+LAUNCH_SH
+  chmod +x "$OUT/Start-LUMEN.sh"
+fi
 
 # Ad-hoc sign every native file in the bundled runtime so macOS does not flag it as damaged.
 if [ "$OS" = "darwin" ] && command -v codesign >/dev/null 2>&1; then

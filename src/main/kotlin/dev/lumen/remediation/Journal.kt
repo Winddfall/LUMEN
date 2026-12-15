@@ -67,31 +67,29 @@ object Journal {
         File(dir, "rollback-result.txt").apply { writeText(renderApplied(report)) }
 
     private fun renderPlan(plan: RemediationPlan): String = buildString {
-        appendLine("LUMEN 缓解计划（尚未执行）")
+        val grouped = plan.actions.groupBy { it.packageName }
+        appendLine("LUMEN 后台限制计划（尚未执行）")
         appendLine("设备：${plan.deviceModel}  生成：${plan.createdAt}")
         appendLine()
-        if (plan.actions.isEmpty()) appendLine("没有需要限制的应用。")
-        plan.actions.groupBy { it.packageName }.forEach { (pkg, items) ->
-            appendLine("■ $pkg")
-            appendLine("  依据：${items.first().reason}")
-            items.forEach { a ->
-                val cap = Capabilities.byId(a.capabilityId)
-                appendLine("  - ${cap?.title ?: a.capabilityId} → ${a.restrictedValue}")
-                appendLine("    副作用：${a.sideEffect}")
+        if (grouped.isEmpty()) {
+            appendLine("没有需要限制的应用。")
+        } else {
+            appendLine("将限制以下 ${grouped.size} 个应用的后台运行：")
+            grouped.values.forEach { items ->
+                appendLine("  - ${items.first().label}")
             }
-        }
-        if (plan.manual.isNotEmpty()) {
             appendLine()
-            appendLine("以下动作 LUMEN 不会自动执行，仅供你自行判断：")
-            plan.manual.forEach { appendLine("  - ${it.packageName}：${it.action.title}（${it.why}）") }
+            appendLine("具体操作（全部可一键恢复）：")
+            appendLine("  1. 禁止退到后台后继续偷偷运行")
+            appendLine("  2. 设为低活跃待机，减少后台唤醒")
         }
         if (plan.skipped.isNotEmpty()) {
             appendLine()
-            appendLine("已跳过：")
+            appendLine("已自动跳过（保护系统功能）：")
             plan.skipped.forEach { appendLine("  - $it") }
         }
         appendLine()
-        appendLine("说明：这些是后台限制，不代表资源消耗已下降，也不代表问题已解决。")
+        appendLine("说明：限制后通常可改善后台耗电、内存占用与手机发热；前台正常使用不受影响，后台推送或下载可能会有延迟。随时可运行 lumen rollback 一键恢复原状。")
     }
 
     private fun renderApplied(report: ExecutionReport): String = buildString {

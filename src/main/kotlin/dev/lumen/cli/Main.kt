@@ -65,7 +65,7 @@ internal fun formatScanScope(selection: PackageSelection): String {
 
 internal class CliError(override val message: String, val hint: String? = null) : Exception(message)
 
-private val supportedCommands = setOf("setup", "scan", "doctor", "devices", "plan", "apply", "rollback", "ios")
+private val supportedCommands = setOf("wizard", "setup", "scan", "doctor", "devices", "plan", "apply", "rollback", "ios")
 
 fun main(args: Array<String>) {
     try {
@@ -88,8 +88,12 @@ fun main(args: Array<String>) {
 }
 
 private fun run(args: Array<String>) {
-    if (args.isEmpty() || args.contains("--help") || args.contains("-h")) {
+    if (args.contains("--help") || args.contains("-h")) {
         usage()
+        return
+    }
+    if (args.isEmpty()) {
+        if (canPrompt()) wizardCommand(defaultWizardOptions()) else usage()
         return
     }
     if (args.contains("--version") || args.contains("-v")) {
@@ -99,6 +103,7 @@ private fun run(args: Array<String>) {
 
     val options = parse(args.toList())
     when (options.command) {
+        "wizard" -> return wizardCommand(options)
         "setup" -> return setupCommand(options)
         "plan" -> return planCommand(options)
         "apply" -> return applyCommand(options)
@@ -127,6 +132,10 @@ private fun run(args: Array<String>) {
 }
 
 internal fun runIos(options: Options) {
+    if (options.command == "ios:setup") {
+        iosSetupCommand(options)
+        return
+    }
     val ssh = IosSsh(
         SshConfig(
             host = options.iosHost,
@@ -149,14 +158,29 @@ internal fun runIos(options: Options) {
             println("  status     ready")
         }
         "ios:scan" -> {
+            Ui.banner(TOOL_VERSION)
             Ui.section("扫描")
             Ui.row("目标", ssh.targetLabel)
+            val scopeHint = when {
+                options.packageName != null -> options.packageName
+                options.includeSystem -> "全部应用"
+                else -> "第三方应用"
+            }
+            Ui.row("范围", scopeHint)
             Ui.row("输出", options.output.path)
             println()
+            Ui.note("正在读取设备应用清单与目录线索…")
+            var beam: Ui.Beam? = null
             val result = scanner.scan(
                 packageName = options.packageName,
-                progress = { println("  · $it") },
+                includeSystem = options.includeSystem,
+                onProgress = { p ->
+                    val bar = beam ?: Ui.Beam(p.total, "扫描").also { beam = it }
+                    bar.update(p.completed)
+                },
             )
+            beam?.commit()
+            println()
             val risks = result.apps.mapNotNull(RiskPolicy::assess)
             val files = ReportWriter.write(
                 outputDir = options.output,
@@ -176,7 +200,8 @@ internal fun runIos(options: Options) {
             box.top("LUMEN $TOOL_VERSION")
             box.line()
             box.line("${Ui.bold(result.device.model)}  " + Ui.dim("iOS/iPadOS ${result.device.androidRelease} · ${result.device.abi}"))
-            box.line(Ui.dim("深度扫描 · 读取应用二进制、资源与数据容器"))
+            val scopeLabel = if (result.thirdPartyOnly) "${result.completedPackages.size} 个第三方应用/容器" else "${result.completedPackages.size} 个应用/容器"
+            box.line(Ui.dim("深度扫描 · 读取 $scopeLabel 的二进制、资源与数据容器"))
             box.line()
             box.divider("结果")
             box.line()
@@ -188,6 +213,7 @@ internal fun runIos(options: Options) {
             if (llm.isNotEmpty()) {
                 box.divider("LLM 证据")
                 box.line()
+                box.line(Ui.dim("点亮越多，证据越深；不代表正在运行"))
                 llm.sortedByDescending { it.verdict?.stage?.rank ?: 0 }.take(8).forEach { app ->
                     val name = app.displayName?.takeIf { it.isNotBlank() }
                     val cell = if (name != null) Ui.bold(name) + " " + Ui.dim(app.packageName) else app.packageName
@@ -204,6 +230,10 @@ internal fun runIos(options: Options) {
             box.line(Ui.dim("文件  ") + "report.md · report.json · blind-spots.md · inventory.tsv")
             box.bottom()
             result.warnings.forEach { Ui.caution(it) }
+            dev.lumen.platform.Notifier.send(
+                "LUMEN iOS 扫描完成",
+                "${result.completedPackages.size} 个应用，LLM 候选 $llmApps，建议复核 $review。报告：${files.markdown.name}",
+            )
         }
         else -> throw CliError("未知 iOS 命令：${options.command}")
     }
@@ -294,9 +324,10 @@ internal fun scan(adb: Adb, inspector: DeviceInspector, options: Options) {
         beam.update(progress.completed)
     }
     beam.commit()
+    println()
 
     val scopeWarning = if (selection.thirdPartyOnly && selection.skippedSystemCount > 0) {
-        "默认仅扫描第三方应用（已跳过 ${selection.skippedSystemCount} 个系统应用）；如需排查系统/厂商预装模型，请加 --all"
+        "仅扫第三方应用（跳过 ${selection.skippedSystemCount} 个系统应用），全机请加 --all"
     } else null
     val allWarnings = result.globalWarnings + listOfNotNull(scopeWarning)
 
@@ -407,7 +438,7 @@ private fun parse(args: List<String>): Options {
     if (positionals.first() !in supportedCommands) throw CliError("未知命令：${positionals.first()}")
     val command = if (positionals.first() == "ios") {
         val subcommand = positionals.getOrNull(1)
-            ?: throw CliError("缺少 iOS 子命令", "可用：lumen ios doctor 或 lumen ios scan")
+            ?: throw CliError("缺少 iOS 子命令", "可用：lumen ios setup、lumen ios doctor 或 lumen ios scan")
         if (positionals.size > 2) {
             throw CliError("多余参数：${positionals.drop(2).joinToString(" ")}")
         }
@@ -445,6 +476,7 @@ private fun usage() {
         """
 
           开始使用
+            lumen                          进入交互向导（装 adb → 等插线 → 扫描 → 可选缓解）
             lumen setup                    检查 adb 和设备，并可直接开始扫描
             lumen scan                     扫描已连接的 Android 手机（默认仅第三方应用）
             lumen doctor                   只检查设备和环境，不扫描
@@ -454,9 +486,13 @@ private fun usage() {
             lumen apply [目录]             确认后执行，逐项复查，写回滚记录
             lumen rollback [目录]          按记录恢复到修改前的值
 
+          越狱 iOS（进阶 / root SSH）
+            lumen ios setup                检查 ssh、iproxy、USB 隧道与越狱设备
+            lumen ios doctor               只检查越狱 iOS 连接状态，不扫描
+            lumen ios scan                 深度扫描越狱 iOS 应用与数据容器
+
           其他
             lumen devices                  列出 Android 设备
-            lumen ios doctor | ios scan    越狱 iOS 专用（root SSH）
 
           常用选项
             --serial <编号>                多台设备时指定一台
@@ -465,6 +501,8 @@ private fun usage() {
             --out <目录>                   输出目录，默认 lumen-out
             --no-cache                     忽略本地缓存，强制重新扫描
             --yes                          跳过确认（脚本用）
+            --identity <私钥>              iOS SSH 免密私钥路径
+            --host / --port / --user       iOS SSH 地址（默认 root@127.0.0.1:2222）
 
           扫描默认只读，不执行第三方模型；只有 apply 和 rollback 会写设备，且都会先确认。
         """.trimIndent()

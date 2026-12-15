@@ -156,4 +156,57 @@ class IosScannerTest {
         assertTrue(app.hasLlmEvidence)
         assertEquals(1, app.configArtifacts.size)
     }
+
+    @Test
+    fun `defaults to third-party apps and reports structured progress`() {
+        val remote = object : IosRemote {
+            override val targetLabel: String = "root@127.0.0.1:2222"
+
+            override fun exec(script: String, timeoutSec: Long): SshResult = when {
+                script.contains("ProductVersion") -> SshResult(
+                    0,
+                    """
+                    PLUTIL	ready
+                    VERSION	18.5
+                    BUILD	22F76
+                    MODEL	iPad7,11
+                    ARCH	arm64
+                    UID	0
+                    DATA	readable
+                    """.trimIndent() + "\n",
+                )
+                script.contains("scan_root") -> SshResult(
+                    0,
+                    """
+                    A	com.example.thirdparty	1	no	/var/containers/Bundle/Application/U1/Third.app	Third
+                    A	com.apple.mobilesafari	1	yes	/Applications/MobileSafari.app	Safari
+                    D	com.apple.notes	/var/mobile/Containers/Data/Application/D1
+                    G	group.com.apple.notes	/var/mobile/Containers/Shared/AppGroup/G1
+                    #DONE
+                    """.trimIndent() + "\n",
+                )
+                else -> SshResult(1, "unexpected command")
+            }
+        }
+
+        val updates = mutableListOf<IosScanProgress>()
+        val thirdParty = IosScanner(remote).scan(onProgress = { updates += it })
+
+        assertTrue(thirdParty.thirdPartyOnly)
+        assertEquals(3, thirdParty.skippedSystemCount)
+        assertEquals(setOf("com.example.thirdparty"), thirdParty.completedPackages)
+        assertEquals(listOf(0 to 1, 1 to 1), updates.map { it.completed to it.total })
+        assertTrue(thirdParty.warnings.any { it.contains("--all") })
+
+        val all = IosScanner(remote).scan(includeSystem = true)
+        assertEquals(false, all.thirdPartyOnly)
+        assertEquals(0, all.skippedSystemCount)
+        assertEquals(
+            setOf("com.example.thirdparty", "com.apple.mobilesafari", "com.apple.notes", "group.com.apple.notes"),
+            all.completedPackages,
+        )
+
+        val targetedSystem = IosScanner(remote).scan(packageName = "com.apple.mobilesafari")
+        assertEquals(setOf("com.apple.mobilesafari"), targetedSystem.completedPackages)
+    }
 }

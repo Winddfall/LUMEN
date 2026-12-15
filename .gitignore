@@ -7,6 +7,3 @@
 *.iml
 .idea/
 
-# Local research notes and device fixtures may contain private scan evidence.
-/问题.md
-/fixtures/private/

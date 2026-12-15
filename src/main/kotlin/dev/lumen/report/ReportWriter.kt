@@ -165,7 +165,7 @@ object ReportWriter {
 
         if (llmApps.isNotEmpty()) {
             appendLine("## 应用详情")
-            llmApps.forEach { appendApp(this, it, report.risks.firstOrNull { risk -> risk.packageName == it.packageName }) }
+            llmApps.forEach { appendApp(this, report, it, report.risks.firstOrNull { risk -> risk.packageName == it.packageName }) }
         }
 
         appendLine()
@@ -181,7 +181,7 @@ object ReportWriter {
         }
     }
 
-    private fun appendApp(builder: StringBuilder, app: AppScan, risk: RiskFinding?) {
+    private fun appendApp(builder: StringBuilder, report: ScanReport, app: AppScan, risk: RiskFinding?) {
         builder.appendLine()
         val name = app.displayName?.takeIf { it.isNotBlank() }
         builder.appendLine("### " + (name?.let { "${md(it)} · " } ?: "") + "`${app.packageName}`")
@@ -274,6 +274,36 @@ object ReportWriter {
         if (app.warnings.isNotEmpty()) {
             builder.appendLine("- 警告：${app.warnings.joinToString("；")}")
         }
+        builder.appendLine()
+        builder.appendLine("<details>")
+        builder.appendLine("<summary>📣 一键脱敏上报片段（已剔除序列号与隐私字段，可直接复制到 GitHub Issue）</summary>")
+        builder.appendLine()
+        builder.appendLine("```markdown")
+        builder.appendLine(desensitizedSnippet(report, app))
+        builder.appendLine("```")
+        builder.appendLine()
+        builder.appendLine("上报入口：https://github.com/Winddfall/LUMEN/issues/new?template=app_sighting.yml")
+        builder.appendLine("</details>")
+    }
+
+    internal fun desensitizedSnippet(report: ScanReport, app: AppScan): String {
+        val namePrefix = app.displayName?.takeIf { it.isNotBlank() }?.let { "${md(it)} " } ?: ""
+        val versionText = app.versionCode?.toString() ?: "未知"
+        val stageText = app.verdict?.takeIf { it.stage != dev.lumen.CapabilityStage.NONE }?.stage?.label
+            ?: "已发现 LLM 线索"
+        val formats = app.modelArtifacts.map { it.format }.distinct().joinToString(", ")
+            .ifBlank { "无直接模型文件" }
+        val runtimes = app.runtimeArtifacts.map { it.family }.distinct().joinToString(", ")
+            .ifBlank { "未识别" }
+        val signalCount = app.binaryEvidence.sumOf { it.signals.size }
+        return listOf(
+            "- 应用：$namePrefix(`${md(app.packageName)}`) · 版本 `$versionText`",
+            "- 平台：${md(report.device.platform)} ${md(report.device.androidRelease)} (`${md(report.device.abi)}`) · LUMEN ${md(report.metadata.toolVersion)}",
+            "- 证据阶段：$stageText",
+            "- 模型格式：${md(formats)}",
+            "- 推理框架：${md(runtimes)}",
+            "- 线索统计：模型资产 ${app.modelArtifacts.size} · 配置线索 ${app.configArtifacts.size} · 二进制信号 $signalCount",
+        ).joinToString("\n")
     }
 
     private fun md(value: String): String = value

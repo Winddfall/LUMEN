@@ -72,7 +72,7 @@ class IosSsh(
         } catch (error: Exception) {
             throw IosSshException(
                 "无法启动 SSH：${error.message ?: error::class.simpleName}",
-                "确认 iPad 已越狱；palera1n 内置 Dropbear 使用设备端 44 端口，先运行 iproxy 2222 44。",
+                "确认本机 ssh 可用、设备已越狱，并已通过 iproxy 将本机端口转发到设备上的 SSH 服务。",
             )
         }
     }

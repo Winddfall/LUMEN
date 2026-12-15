@@ -129,9 +129,58 @@ object Ui {
 
     /** What went wrong, what to do, in that order, in a box that is easy to spot in a long log. */
     fun problem(title: String, steps: List<String>) {
+        val width = (terminalColumns() - 2).coerceIn(40, 74)
+        val inner = width - 2
+        val tl = if (glyphs) "╭" else "+"
+        val tr = if (glyphs) "╮" else "+"
+        val bl = if (glyphs) "╰" else "+"
+        val br = if (glyphs) "╯" else "+"
+        val ml = if (glyphs) "├" else "+"
+        val mr = if (glyphs) "┤" else "+"
+        val h = if (glyphs) "─" else "-"
+        val v = if (glyphs) "│" else "|"
+        fun rule(left: String, right: String, label: String?) {
+            val content = if (label.isNullOrBlank()) {
+                h.repeat(inner)
+            } else {
+                "$h $label " + h.repeat((width - 5 - visibleWidth(label)).coerceAtLeast(0))
+            }
+            System.err.println(dim("$left$content$right"))
+        }
+        fun wrapErr(text: String, prefix: String = ""): List<String> {
+            val avail = (inner - 2 - visibleWidth(prefix)).coerceAtLeast(8)
+            val lines = mutableListOf<String>()
+            val current = StringBuilder()
+            var used = 0
+            for (ch in text) {
+                val w = if (ch.code > 0x2E80) 2 else 1
+                if (used + w > avail) {
+                    lines += prefix + current
+                    current.clear()
+                    used = 0
+                }
+                current.append(ch)
+                used += w
+            }
+            if (current.isNotEmpty()) lines += prefix + current
+            return lines
+        }
+        fun line(text: String = "") = System.err.println(dim(v) + " " + padAnsi(text, inner - 2) + " " + dim(v))
+
         System.err.println()
-        System.err.println("  " + red(if (glyphs) "▌" else "|") + " " + bold(title))
-        steps.forEachIndexed { i, step -> System.err.println("  " + dim("${i + 1}.") + " $step") }
+        rule(tl, tr, red("出错了"))
+        wrapErr(title).forEach { line(bold(it)) }
+        if (steps.isNotEmpty()) {
+            rule(ml, mr, "怎么办")
+            steps.forEachIndexed { i, step ->
+                val prefix = if (steps.size == 1) "" else "${i + 1}. "
+                val cont = " ".repeat(prefix.length)
+                wrapErr(step, prefix).forEachIndexed { idx, part ->
+                    line(if (idx == 0) part else cont + part.removePrefix(prefix))
+                }
+            }
+        }
+        rule(bl, br, null)
         System.err.println()
     }
 

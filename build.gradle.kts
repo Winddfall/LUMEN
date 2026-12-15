@@ -4,7 +4,7 @@ plugins {
 }
 
 group = "dev.lumen"
-version = "0.2.0-dev"
+version = "0.2.0"
 
 dependencies {
     implementation("com.google.code.gson:gson:2.15.0")

@@ -1,7 +1,7 @@
 package dev.lumen
 
 const val SCHEMA_VERSION = 2
-const val TOOL_VERSION = "0.2.0-dev"
+const val TOOL_VERSION = "0.2.0"
 
 data class DeviceLine(
     val serial: String,

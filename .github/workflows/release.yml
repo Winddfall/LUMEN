@@ -1,0 +1,184 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Run tests
+        run: ./scripts/test.sh
+
+  build-unix:
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: Linux
+          - os: macos-14
+            label: macOS-AppleSilicon
+          - os: macos-15-intel
+            label: macOS-Intel
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Ensure zip is available (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y zip
+
+      - name: Build self-contained package
+        run: ./scripts/package.sh
+
+      - name: Create portable zip
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "$TAG" != v* ]]; then
+            VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' build.gradle.kts | head -1)"
+            TAG="v${VERSION}"
+          fi
+          DIR="$(find dist -mindepth 1 -maxdepth 1 -type d -name 'lumen-*' | head -1)"
+          OUT_NAME="lumen-${TAG}-${{ matrix.label }}-portable.zip"
+          (cd "$(dirname "$DIR")" && zip -r -q -y "../${OUT_NAME}" "$(basename "$DIR")")
+          mv "${OUT_NAME}" dist/
+          ls -lh "dist/${OUT_NAME}"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lumen-${{ matrix.label }}
+          path: dist/lumen-*-${{ matrix.label }}-portable.zip
+          if-no-files-found: error
+
+  build-windows:
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Build distribution
+        shell: pwsh
+        run: .\gradlew.bat installDist --no-daemon
+
+      - name: Package self-contained lumen.exe with jlink + jpackage
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $versionLine = Select-String -Path "build.gradle.kts" -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          $version = $versionLine.Matches[0].Groups[1].Value
+          $tag = "${{ github.ref_name }}"
+          if (-not $tag.StartsWith("v")) { $tag = "v$version" }
+
+          $folderName = "lumen-$version-windows-x64"
+          $zipName = "lumen-$tag-Windows-portable.zip"
+          $libDir = "build\install\lumen\lib"
+          $mainJar = (Get-ChildItem "$libDir\lumen-*.jar" | Select-Object -First 1).Name
+          if (-not $mainJar) { throw "Cannot find main lumen jar in $libDir" }
+
+          $jars = (Get-ChildItem "$libDir\*.jar" | ForEach-Object { $_.FullName })
+          $deps = (& jdeps --multi-release 21 --print-module-deps --ignore-missing-deps @jars).Trim()
+          $modules = "$deps,jdk.crypto.ec,jdk.localedata,jdk.unsupported"
+
+          if (Test-Path "dist") { Remove-Item -Recurse -Force "dist" }
+          New-Item -ItemType Directory -Path "dist" | Out-Null
+
+          & jlink `
+            --add-modules $modules `
+            --strip-debug `
+            --no-header-files `
+            --no-man-pages `
+            --compress zip-6 `
+            --output "dist\runtime"
+
+          & jpackage `
+            --type app-image `
+            --name lumen `
+            --input $libDir `
+            --main-jar $mainJar `
+            --main-class dev.lumen.cli.MainKt `
+            --runtime-image "dist\runtime" `
+            --win-console `
+            --java-options "-Dfile.encoding=UTF-8" `
+            --java-options "-Dsun.stdout.encoding=UTF-8" `
+            --java-options "-Dsun.stderr.encoding=UTF-8" `
+            --dest "dist\image"
+
+          Move-Item "dist\image\lumen" "dist\$folderName"
+          Copy-Item "README.md", "LICENSE" "dist\$folderName\" -ErrorAction SilentlyContinue
+
+          @(
+            '@echo off',
+            'chcp 65001 >nul',
+            'cd /d "%~dp0"',
+            '"%~dp0lumen.exe"',
+            'echo.',
+            'pause'
+          ) | Set-Content -Path "dist\$folderName\Start LUMEN.bat" -Encoding ASCII
+
+          & "dist\$folderName\lumen.exe" --version
+
+          Compress-Archive -Path "dist\$folderName" -DestinationPath "dist\$zipName" -Force
+          Get-Item "dist\$zipName"
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lumen-Windows
+          path: dist/lumen-*-Windows-portable.zip
+          if-no-files-found: error
+
+  release:
+    needs: [test, build-unix, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          sha256sum *.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true

@@ -165,4 +165,98 @@ class ReportWriterTest {
         assertTrue(markdown.contains("Keychain"))
         assertFalse(markdown.contains("普通 ADB shell 不能读取"))
     }
+
+    @Test
+    fun `llm report includes privacy-safe submission snippet without serial uid or prompt hashes`() {
+        val app = AppScan(
+            packageName = "com.example.ai",
+            versionCode = 2026,
+            uid = 10123,
+            isSystem = false,
+            installer = "com.android.vending",
+            apkPaths = listOf("/data/app/base.apk"),
+            displayName = "示例助手",
+            modelArtifacts = listOf(
+                ModelArtifact(
+                    format = "MNN",
+                    category = ModelCategory.LLM,
+                    container = "APK",
+                    path = "/data/app/base.apk!/assets/qwen.mnn",
+                    sizeBytes = 4096,
+                    confidence = Confidence.OBSERVED,
+                )
+            ),
+            runtimeArtifacts = listOf(
+                dev.lumen.RuntimeArtifact(
+                    family = "MNN",
+                    container = "APK",
+                    path = "/data/app/base.apk!/lib/arm64-v8a/libMNN.so",
+                    evidence = "libMNN.so",
+                )
+            ),
+            configArtifacts = listOf(
+                ConfigArtifact(
+                    container = "external-storage",
+                    path = "/sdcard/Android/data/com.example.ai/files/llm.json",
+                    sizeBytes = 64,
+                    sha256 = "abc",
+                    llmCandidate = true,
+                    referencesModel = true,
+                    embeddedModel = true,
+                    modelFields = listOf("$.llm_model"),
+                    promptFields = listOf(
+                        PromptEvidence(
+                            field = "$.system_prompt",
+                            valueLength = 12,
+                            valueSha256 = "secret_prompt_hash_def",
+                        )
+                    ),
+                )
+            ),
+            verdict = dev.lumen.CapabilityVerdict(
+                stage = dev.lumen.CapabilityStage.WEIGHTS_ON_DISK,
+                isLlm = true,
+                summary = "权重已落地",
+                chain = listOf("MNN"),
+            ),
+        )
+        val files = ReportWriter.write(
+            outputDir = Files.createTempDirectory("lumen-snippet-").toFile(),
+            device = DeviceInfo(
+                serial = "ABCDEF123456",
+                state = "device",
+                manufacturer = "vivo",
+                brand = "vivo",
+                model = "V2465A",
+                product = "V2465A",
+                androidRelease = "16",
+                sdk = "36",
+                fingerprint = "secret-fingerprint",
+                abi = "arm64-v8a",
+            ),
+            packages = listOf(PackageRecord("com.example.ai", "/data/app/base.apk", 2026, 10123, false)),
+            scannedPackages = 1,
+            failedPackages = emptySet(),
+            apps = listOf(app),
+            risks = emptyList(),
+            warnings = emptyList(),
+        )
+
+        val snippet = ReportWriter.desensitizedSnippet(files.report, app)
+        assertTrue(snippet.contains("示例助手 (`com.example.ai`) · 版本 `2026`"))
+        assertTrue(snippet.contains("Android 16 (`arm64-v8a`)"))
+        assertTrue(snippet.contains("证据阶段：本地存在可用权重"))
+        assertTrue(snippet.contains("模型格式：MNN"))
+        assertTrue(snippet.contains("推理框架：MNN"))
+        assertFalse(snippet.contains("ABCDEF123456"))
+        assertFalse(snippet.contains("****3456"))
+        assertFalse(snippet.contains("10123"))
+        assertFalse(snippet.contains("secret_prompt_hash_def"))
+        assertFalse(snippet.contains("secret-fingerprint"))
+        assertFalse(snippet.contains("/sdcard/"))
+
+        val markdown = files.markdown.readText()
+        assertTrue(markdown.contains("<summary>📣 一键脱敏上报片段"))
+        assertTrue(markdown.contains("issues/new?template=app_sighting.yml"))
+    }
 }

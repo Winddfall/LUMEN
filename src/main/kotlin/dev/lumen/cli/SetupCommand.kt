@@ -62,9 +62,14 @@ internal fun setupDeviceIndicator(state: SetupDeviceState): String = when (state
     SetupDeviceState.CONNECT -> Ui.bad
 }
 
-private fun renderSetup(adb: ToolStatus, devices: List<DeviceLine>, offerScan: Boolean = false) {
+internal fun renderSetup(
+    adb: ToolStatus,
+    devices: List<DeviceLine>,
+    offerScan: Boolean = false,
+    title: String = "LUMEN setup",
+) {
     val box = Ui.Box(SETUP_BOX_WIDTH)
-    box.top("LUMEN setup")
+    box.top(title)
     box.line()
     box.line(toolState(adb.state) + "  " + Ui.padCjk("adb", 8) + describes(adb.state))
 

@@ -11,13 +11,19 @@ data class PlannedAction(
     val restrictedValue: String,
     val reason: String,
     val sideEffect: String,
-)
+    val displayName: String? = null,
+) {
+    val label: String get() = displayName?.takeIf { it.isNotBlank() } ?: packageName
+}
 
 data class ManualItem(
     val packageName: String,
     val action: ManualAction,
     val why: String,
-)
+    val displayName: String? = null,
+) {
+    val label: String get() = displayName?.takeIf { it.isNotBlank() } ?: packageName
+}
 
 data class RemediationPlan(
     val createdAt: String,
@@ -53,13 +59,13 @@ object Planner {
             if (!worthLimiting) continue
 
             if (app.isSystem) {
-                manual += ManualItem(app.packageName, ManualAction.DISABLE, "系统应用，LUMEN 不自动限制；系统应用被禁用或卸载后可能被 OTA 装回。")
-                skipped += "${app.packageName}：系统应用"
+                manual += ManualItem(app.packageName, ManualAction.DISABLE, "系统内置应用，自动跳过以防影响系统功能。", app.displayName)
+                skipped += "${app.displayName?.takeIf { it.isNotBlank() } ?: app.packageName}（系统应用）"
                 continue
             }
             if (app.sharedUser != null) {
-                manual += ManualItem(app.packageName, ManualAction.SYSTEM_COMPONENT, "共享 UID ${app.sharedUser}，限制会影响同 UID 的其他应用。")
-                skipped += "${app.packageName}：共享 UID ${app.sharedUser}"
+                manual += ManualItem(app.packageName, ManualAction.SYSTEM_COMPONENT, "与系统组件共享权限，自动跳过以保安全。", app.displayName)
+                skipped += "${app.displayName?.takeIf { it.isNotBlank() } ?: app.packageName}（系统关联组件）"
                 continue
             }
 
@@ -71,9 +77,9 @@ object Planner {
                     restrictedValue = capability.restrictedValue,
                     reason = reason,
                     sideEffect = capability.sideEffect,
+                    displayName = app.displayName,
                 )
             }
-            manual += ManualItem(app.packageName, ManualAction.FORCE_STOP, ManualAction.FORCE_STOP.reason)
         }
         return RemediationPlan(createdAt, deviceSerial, deviceModel, actions, manual, skipped)
     }

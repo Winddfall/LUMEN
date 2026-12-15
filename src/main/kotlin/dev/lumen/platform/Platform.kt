@@ -36,6 +36,24 @@ object Platform {
         return candidates.firstOrNull(::usable)
     }
 
+    fun findSsh(): String? {
+        which("ssh")?.let { return it }
+        if (!isWindows) {
+            listOf("/usr/bin/ssh", "/opt/homebrew/bin/ssh", "/usr/local/bin/ssh")
+                .firstOrNull(::usable)?.let { return it }
+        }
+        return null
+    }
+
+    fun findIproxy(): String? {
+        which("iproxy")?.let { return it }
+        if (!isWindows) {
+            listOf("/opt/homebrew/bin/iproxy", "/usr/local/bin/iproxy", "/usr/bin/iproxy")
+                .firstOrNull(::usable)?.let { return it }
+        }
+        return null
+    }
+
     fun which(command: String): String? {
         val path = System.getenv("PATH") ?: return null
         val extensions = if (isWindows) listOf(".exe", ".bat", ".cmd", "") else listOf("")

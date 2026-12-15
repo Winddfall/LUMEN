@@ -1,0 +1,71 @@
+name: "📣 端侧模型线索上报（App Sighting）"
+description: "上报通过 LUMEN 发现的内置端侧大模型或推理框架应用"
+title: "[Sighting] "
+labels: ["app-sighting"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢分享线索！这里仅收集 **LUMEN 静态扫描观察到的客观事实**，请勿包含设备序列号、个人账号信息或敏感提示词。
+        如果你已经跑完 `lumen scan` / `lumen ios scan`，可以直接打开 `lumen-out/report.md`，展开对应应用底部的 **「一键脱敏上报片段」** 复制粘贴到下方。
+
+  - type: input
+    id: app_name
+    attributes:
+      label: 应用名称与包名
+      placeholder: "例如：淘宝 / com.taobao.taobao"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: 平台
+      options:
+        - Android
+        - 越狱 iOS
+    validations:
+      required: true
+
+  - type: dropdown
+    id: stage
+    attributes:
+      label: LUMEN 证据阶段
+      options:
+        - 本地存在可用权重
+        - 已下载/暂存模型文件
+        - 已配置下载源/开关
+        - 代码内置能力
+    validations:
+      required: true
+
+  - type: textarea
+    id: snippet
+    attributes:
+      label: LUMEN 脱敏上报片段
+      description: "直接复制 lumen-out/report.md 中对应应用底部的「一键脱敏上报片段」"
+      placeholder: |
+        - 应用：示例应用 (`com.example.app`) · 版本 `12345`
+        - 平台：Android 15 (`arm64-v8a`) · LUMEN 0.2.0
+        - 证据阶段：权重落地
+        - 模型格式：MNN
+        - 推理框架：MNN
+        - 线索统计：模型资产 1 · 配置线索 1 · 二进制信号 3
+    validations:
+      required: true
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: 补充说明（可选）
+      description: "如应用下载渠道、具体版本号（如 10.42.0）、是否开启了特定功能后才下载权重等"
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: 隐私与事实确认
+      options:
+        - label: "我已确认提交内容不包含设备完整序列号、个人账号或敏感提示词"
+          required: true

@@ -14,6 +14,12 @@ import dev.lumen.adb.shellQuote
 import dev.lumen.model.ConfigInspector
 import dev.lumen.model.ModelDetector
 
+data class IosScanProgress(
+    val completed: Int,
+    val total: Int,
+    val packageName: String? = null,
+)
+
 data class IosScanResult(
     val device: DeviceInfo,
     val packages: List<PackageRecord>,
@@ -21,7 +27,14 @@ data class IosScanResult(
     val completedPackages: Set<String>,
     val failedPackages: Set<String>,
     val warnings: List<String>,
+    val skippedSystemCount: Int = 0,
+    val thirdPartyOnly: Boolean = false,
 )
+
+internal fun isAppleSystemIdentifier(identifier: String): Boolean {
+    val lower = identifier.lowercase()
+    return lower.startsWith("com.apple.") || lower.startsWith("group.com.apple.")
+}
 
 class IosScanner(private val ssh: IosRemote) {
     fun inspectDevice(): DeviceInfo {
@@ -103,10 +116,13 @@ class IosScanner(private val ssh: IosRemote) {
 
     fun scan(
         packageName: String? = null,
+        includeSystem: Boolean = false,
         progress: (String) -> Unit = {},
+        onProgress: (IosScanProgress) -> Unit = {},
     ): IosScanResult {
         val device = inspectDevice()
-        val execution = ssh.exec(scanScript(), timeoutSec = 1_800)
+        val thirdPartyOnly = !includeSystem && packageName == null
+        val execution = ssh.exec(scanScript(includeSystem = !thirdPartyOnly), timeoutSec = 1_800)
         if (!execution.ok) {
             throw IosSshException(
                 "iOS 深度扫描失败（ssh exit ${execution.code}${if (execution.timedOut) ", timeout" else ""}）",
@@ -142,6 +158,7 @@ class IosScanner(private val ssh: IosRemote) {
                         if (id.isBlank()) return@forEach
                         val app = mutableApps.getOrPut(id) { MutableIosApp(id) }
                         if (parts[0] == "G") app.isGroup = true
+                        if (isAppleSystemIdentifier(id)) app.isSystem = true
                         app.dataPaths += parts[2]
                     }
                 }
@@ -178,12 +195,15 @@ class IosScanner(private val ssh: IosRemote) {
         if (!done) warnings += "iOS 设备脚本没有返回 #DONE，结果可能不完整"
 
         mergeSatellites(mutableApps, targeted = packageName != null)
-        val filtered = mutableApps.values.filter { app ->
-            !app.mergedInto &&
+        val nonMerged = mutableApps.values.filter { !it.mergedInto }
+        val skippedSystemCount = if (thirdPartyOnly) nonMerged.count { it.isSystem } else 0
+        val filtered = nonMerged.filter { app ->
+            (!thirdPartyOnly || !app.isSystem) &&
                 (packageName == null || app.identifier == packageName)
         }
+        onProgress(IosScanProgress(completed = 0, total = filtered.size))
         var configReads = 0
-        for (app in filtered) {
+        filtered.forEachIndexed { index, app ->
             for ((path, size) in app.configCandidates) {
                 if (configReads >= MAX_CONFIG_READS || (size ?: 0L) > MAX_CONFIG_BYTES) continue
                 configReads++
@@ -206,21 +226,21 @@ class IosScanner(private val ssh: IosRemote) {
                     content = result.output,
                 )?.let(app.configs::add)
             }
-        }
 
-        for (app in filtered) {
             val roots = app.bundlePaths.map { IosDeepScanner.Root("BUNDLE", it) } +
                 app.dataPaths.map { IosDeepScanner.Root(app.containerLabels[it] ?: "DATA", it) }
-            if (roots.isEmpty()) continue
-            progress("深度扫描 ${app.identifier}（${roots.size} 个容器）")
-            val deepResult = IosDeepScanner(ssh).scan(roots) { progress("  $it") }
-            app.binaryEvidence += deepResult.binaryEvidence
-            app.models += deepResult.models
-            app.runtimes += deepResult.runtimes
-            app.configs += deepResult.configs.filter { config -> app.configs.none { it.path == config.path } }
-            app.weakClues += deepResult.weakClues
-            app.warnings += deepResult.warnings
-            app.coverage = deepResult.coverage
+            if (roots.isNotEmpty()) {
+                progress("深度扫描 ${app.identifier}（${roots.size} 个容器）")
+                val deepResult = IosDeepScanner(ssh).scan(roots) { progress("  $it") }
+                app.binaryEvidence += deepResult.binaryEvidence
+                app.models += deepResult.models
+                app.runtimes += deepResult.runtimes
+                app.configs += deepResult.configs.filter { config -> app.configs.none { it.path == config.path } }
+                app.weakClues += deepResult.weakClues
+                app.warnings += deepResult.warnings
+                app.coverage = deepResult.coverage
+            }
+            onProgress(IosScanProgress(completed = index + 1, total = filtered.size, packageName = app.identifier))
         }
 
         val packages = filtered.map { app ->
@@ -249,6 +269,9 @@ class IosScanner(private val ssh: IosRemote) {
                     .thenBy { it.packageName }
             )
 
+        if (thirdPartyOnly && skippedSystemCount > 0) {
+            warnings += "仅扫第三方应用（跳过 $skippedSystemCount 个系统项），全机请加 --all"
+        }
         if (configReads >= MAX_CONFIG_READS) {
             warnings += "配置读取达到上限 $MAX_CONFIG_READS，部分线索未检查"
         }
@@ -261,6 +284,8 @@ class IosScanner(private val ssh: IosRemote) {
             completedPackages = filtered.mapTo(linkedSetOf()) { it.identifier },
             failedPackages = emptySet(),
             warnings = warnings,
+            skippedSystemCount = skippedSystemCount,
+            thirdPartyOnly = thirdPartyOnly,
         )
     }
 
@@ -347,19 +372,16 @@ class IosScanner(private val ssh: IosRemote) {
         return parents.filter { it.identifier.lowercase().startsWith("$vendor.") }.singleOrNull()
     }
 
-    internal fun scanScriptForTesting(): String = scanScript()
+    internal fun scanScriptForTesting(includeSystem: Boolean = false): String = scanScript(includeSystem)
 
-    private fun scanScript(): String = """
+    private fun scanScript(includeSystem: Boolean = false): String = """
         #!/bin/sh
+        INCLUDE_SYSTEM=${if (includeSystem) "1" else "0"}
         PLUTIL=${'$'}(command -v plutil)
         if [ -z "${'$'}PLUTIL" ] || [ ! -x "${'$'}PLUTIL" ]; then
           printf 'X\tmissing-plutil\n'
           exit 2
         fi
-
-        MODEL_RE='\.(mnn(\.weight)?|gguf|ggml|safetensors|onnx|ort|tflite|lite|pte|ptl|task|mlmodel|rknn|tmfile|pdmodel|pdiparams|mindir|nb)$'
-        RUNTIME_RE='(lib.*(mnn|onnxruntime|tensorflowlite|tflite|ncnn|executorch|libtorch|llama|ggml|qnn|snpe).*\.(dylib|framework/.*)|/(mnn|onnxruntime|tensorflowlite|ncnn|executorch|llama|ggml)\.framework/)'
-        CONFIG_RE='(llm|model|mnn|qwen|rerank|userintent|prompt|embedding|intent).*(\.json|\.plist|\.txt|\.cfg|\.conf|\.ini|\.properties)$'
 
         plist_value() {
           value=${'$'}("${'$'}PLUTIL" -extract "${'$'}1" raw -o - "${'$'}2" 2>/dev/null | head -1)
@@ -377,26 +399,54 @@ class IosScanner(private val ssh: IosRemote) {
           ident="${'$'}1"
           container="${'$'}2"
           root="${'$'}3"
-          find "${'$'}root" -type f 2>/dev/null | grep -Ei "${'$'}MODEL_RE" | head -300 | while IFS= read -r file; do
-            size=${'$'}(stat -f %z "${'$'}file" 2>/dev/null || echo 0)
-            printf 'M\t%s\t%s\t%s\t%s\n' "${'$'}ident" "${'$'}container" "${'$'}size" "${'$'}file"
+          TAB=${'$'}(printf '\t')
+          find "${'$'}root" \( -type d \( -name '*.mlmodelc' -o -name '*.mlpackage' \) -prune -exec printf 'D\t%s\n' {} + \) \
+            -o \( -type d -exec printf 'W\t%s\n' {} + \) \
+            -o \( -type f -exec printf 'F\t%s\n' {} + \) 2>/dev/null \
+          | awk -v ident="${'$'}ident" -v container="${'$'}container" '
+            BEGIN { m=0; ml=0; r=0; c=0; w=0 }
+            {
+              tab = index($0, "\t")
+              if (tab == 0) next
+              kind = substr($0, 1, tab - 1)
+              path = substr($0, tab + 1)
+              low = tolower(path)
+              if (kind == "D") {
+                if (ml < 100) { ml++; printf "M\t%s\t%s\t0\t%s\n", ident, container, path }
+              } else if (kind == "W") {
+                if (w < 100 && low ~ /\/(mnn|llm|qwen|rerank|userintent|tbintents)[^\/]*$/) {
+                  w++; printf "W\t%s\t%s\t%s\n", ident, container, path
+                }
+              } else if (kind == "F") {
+                if (m < 300 && low ~ /\.(mnn(\.weight)?|gguf|ggml|safetensors|onnx|ort|tflite|lite|pte|ptl|task|mlmodel|rknn|tmfile|pdmodel|pdiparams|mindir|nb)$/) {
+                  m++; printf "MF\t%s\t%s\t%s\n", ident, container, path
+                }
+                if (r < 100 && low ~ /(lib.*(mnn|onnxruntime|tensorflowlite|tflite|ncnn|executorch|libtorch|llama|ggml|qnn|snpe).*\.(dylib|framework\/.*)|\/(mnn|onnxruntime|tensorflowlite|ncnn|executorch|llama|ggml)\.framework\/)/) {
+                  r++; printf "R\t%s\t%s\t%s\n", ident, container, path
+                }
+                if (c < 100 && low ~ /(llm|model|mnn|qwen|rerank|userintent|prompt|embedding|intent).*(\.json|\.plist|\.txt|\.cfg|\.conf|\.ini|\.properties)$/) {
+                  c++; printf "CF\t%s\t%s\t%s\n", ident, container, path
+                }
+              }
+            }
+          ' | while IFS="${'$'}TAB" read -r tag a1 a2 a3; do
+            case "${'$'}tag" in
+              MF)
+                size=${'$'}(stat -f %z "${'$'}a3" 2>/dev/null || echo 0)
+                printf 'M\t%s\t%s\t%s\t%s\n' "${'$'}a1" "${'$'}a2" "${'$'}size" "${'$'}a3"
+                ;;
+              CF)
+                size=${'$'}(stat -f %z "${'$'}a3" 2>/dev/null || echo 0)
+                printf 'C\t%s\t%s\t%s\t%s\n' "${'$'}a1" "${'$'}a2" "${'$'}size" "${'$'}a3"
+                ;;
+              M)
+                printf 'M\t%s\t%s\t%s\n' "${'$'}a1" "${'$'}a2" "${'$'}a3"
+                ;;
+              *)
+                printf '%s\t%s\t%s\t%s\n' "${'$'}tag" "${'$'}a1" "${'$'}a2" "${'$'}a3"
+                ;;
+            esac
           done
-          find "${'$'}root" -type d \( -name '*.mlmodelc' -o -name '*.mlpackage' \) -prune -print 2>/dev/null \
-            | head -100 | while IFS= read -r directory; do
-              printf 'M\t%s\t%s\t0\t%s\n' "${'$'}ident" "${'$'}container" "${'$'}directory"
-            done
-          find "${'$'}root" -type f 2>/dev/null | grep -Ei "${'$'}RUNTIME_RE" | head -100 | while IFS= read -r file; do
-            printf 'R\t%s\t%s\t%s\n' "${'$'}ident" "${'$'}container" "${'$'}file"
-          done
-          find "${'$'}root" -type f 2>/dev/null | grep -Ei "${'$'}CONFIG_RE" | head -100 | while IFS= read -r file; do
-            size=${'$'}(stat -f %z "${'$'}file" 2>/dev/null || echo 0)
-            printf 'C\t%s\t%s\t%s\t%s\n' "${'$'}ident" "${'$'}container" "${'$'}size" "${'$'}file"
-          done
-          find "${'$'}root" -type d 2>/dev/null \
-            | grep -Ei '/(mnn|llm|qwen|rerank|userintent|tbintents)[^/]*$' \
-            | head -100 | while IFS= read -r directory; do
-              printf 'W\t%s\t%s\t%s\n' "${'$'}ident" "${'$'}container" "${'$'}directory"
-            done
         }
 
         scan_app() {
@@ -413,7 +463,9 @@ class IosScanner(private val ssh: IosRemote) {
             *) system=yes ;;
           esac
           printf 'A\t%s\t%s\t%s\t%s\t%s\n' "${'$'}ident" "${'$'}version" "${'$'}system" "${'$'}app" "${'$'}display"
-          scan_root "${'$'}ident" BUNDLE "${'$'}app"
+          if [ "${'$'}system" = "no" ] || [ "${'$'}INCLUDE_SYSTEM" = "1" ]; then
+            scan_root "${'$'}ident" BUNDLE "${'$'}app"
+          fi
         }
 
         for root in /var/containers/Bundle/Application /Applications /System/Applications; do
@@ -429,7 +481,10 @@ class IosScanner(private val ssh: IosRemote) {
             [ -z "${'$'}ident" ] && continue
             data=${'$'}{metadata%/*}
             printf 'D\t%s\t%s\n' "${'$'}ident" "${'$'}data"
-            scan_root "${'$'}ident" DATA "${'$'}data"
+            case "${'$'}ident" in
+              com.apple.*|group.com.apple.*) [ "${'$'}INCLUDE_SYSTEM" = "1" ] && scan_root "${'$'}ident" DATA "${'$'}data" ;;
+              *) scan_root "${'$'}ident" DATA "${'$'}data" ;;
+            esac
           done
 
         find /var/mobile/Containers/Shared/AppGroup -name '.com.apple.mobile_container_manager.metadata.plist' -print 2>/dev/null \
@@ -438,7 +493,10 @@ class IosScanner(private val ssh: IosRemote) {
             [ -z "${'$'}ident" ] && continue
             group=${'$'}{metadata%/*}
             printf 'G\t%s\t%s\n' "${'$'}ident" "${'$'}group"
-            scan_root "${'$'}ident" APP_GROUP "${'$'}group"
+            case "${'$'}ident" in
+              com.apple.*|group.com.apple.*) [ "${'$'}INCLUDE_SYSTEM" = "1" ] && scan_root "${'$'}ident" APP_GROUP "${'$'}group" ;;
+              *) scan_root "${'$'}ident" APP_GROUP "${'$'}group" ;;
+            esac
           done
 
         printf '#DONE\n'
@@ -448,15 +506,15 @@ class IosScanner(private val ssh: IosRemote) {
         output.contains("Permission denied", ignoreCase = true) ->
             "SSH 认证失败；确认 --user、--identity 和 iPad 上的 OpenSSH 配置。"
         output.contains("Connection refused", ignoreCase = true) ->
-            "SSH 端口没有监听；palera1n 请先运行 iproxy 2222 44，普通 OpenSSH 才使用 22。"
+            "SSH 端口没有监听；请先通过 iproxy 将本机端口转发到设备上的 SSH 服务端口（常见为 22 或 44），或用 --port 指定对应端口。"
         output.contains("kex_exchange_identification", ignoreCase = true) ||
             output.contains("Connection reset", ignoreCase = true) ||
             output.contains("Connection closed", ignoreCase = true) ->
-            "TCP 能连到 iPad 的 44 端口，但对面没有完成 SSH 握手：越狱环境里的 SSH 守护进程没有正常运行。" +
-                "请解锁 iPad 打开 palera1n Loader 完成初始化；仍不行则在 palera1n 里先 Force Revert 再重新越狱一次。"
+            "TCP 已连上本地转发端口，但设备端未完成 SSH 握手：可能是 iproxy 转发的目标端口与设备实际运行的 SSH 服务不一致，或设备端 SSH 服务未启动。" +
+                "请解锁设备确认越狱环境与 SSH 服务正常，并核对 iproxy 转发端口。"
         output.contains("Host key verification failed", ignoreCase = true) ->
             "SSH 主机密钥不匹配；检查 --known-hosts 或移除旧密钥。"
-        else -> "检查 iproxy、SSH 密钥、root 用户和设备解锁状态；palera1n Dropbear 端口通常是 44。"
+        else -> "检查 iproxy 转发端口、SSH 密钥（--identity）、root 用户和设备解锁状态。"
     }
 
     companion object {
