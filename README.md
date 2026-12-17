@@ -14,6 +14,8 @@
 [![license](https://img.shields.io/github/license/Winddfall/LUMEN?style=flat-square)](LICENSE)
 ![platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-2ea44f?style=flat-square)
 
+**中文** | [English](docs/README.en.md)
+
 **手机端侧大模型本地审计工具。**
 
 越来越多移动应用在本地塞入了大模型权重与推理框架，可能导致手机耗电和发热。
