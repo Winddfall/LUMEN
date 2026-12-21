@@ -23,6 +23,7 @@ import java.security.SecureRandom
 object ApkStreamExtractor {
     const val STREAM_THRESHOLD_BYTES = 32L * 1024 * 1024
     private const val MAX_STREAM_ENTRIES = 120
+    private const val MAX_MANIFEST_BYTES = 4L * 1024 * 1024
     private const val MAX_ARSC_BYTES = 64L * 1024 * 1024
     private const val HIGH_ENTROPY_SKIP_THRESHOLD = 4L * 1024 * 1024
     private const val PROBE_SAMPLE_BYTES = 512
@@ -75,10 +76,12 @@ object ApkStreamExtractor {
                 val bounded = BoundedInputStream(input, entrySize)
                 when {
                     entryName == "AndroidManifest.xml" -> {
-                        if (entrySize <= 4L * 1024 * 1024) manifestBytes = bounded.readAllBytes()
+                        if (entrySize > MAX_MANIFEST_BYTES) return@execRawStreaming
+                        manifestBytes = bounded.readAllBytes()
                     }
                     entryName == "resources.arsc" -> {
-                        if (entrySize <= MAX_ARSC_BYTES) arscBytes = bounded.readAllBytes()
+                        if (entrySize > MAX_ARSC_BYTES) return@execRawStreaming
+                        arscBytes = bounded.readAllBytes()
                     }
                     else -> {
                         val container = if (entryName.endsWith(".so") || entryName.endsWith(".dex")) "APK_NATIVE" else "BUNDLE"
@@ -171,6 +174,9 @@ object ApkStreamExtractor {
                 name = ${'$'}4
                 if (name ~ /\/$/) next
                 l = tolower(name)
+                # Fall back to the local APK reader before sending oversized label metadata.
+                if ((name == "AndroidManifest.xml" && sz > $MAX_MANIFEST_BYTES) ||
+                    (name == "resources.arsc" && sz > $MAX_ARSC_BYTES)) { bad = 1; exit }
                 if (name == "AndroidManifest.xml" || name == "resources.arsc") {
                   n++; tot += sz; out[n] = sz "\t" name; next
                 }

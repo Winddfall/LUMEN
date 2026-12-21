@@ -1,5 +1,6 @@
 package dev.lumen.report
 
+import com.google.gson.Gson
 import dev.lumen.AppScan
 import dev.lumen.ConfigArtifact
 import dev.lumen.DeviceInfo
@@ -10,12 +11,58 @@ import dev.lumen.ModelArtifact
 import dev.lumen.ModelCategory
 import dev.lumen.RiskFinding
 import dev.lumen.RiskLevel
+import dev.lumen.ScanReport
 import java.nio.file.Files
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class ReportWriterTest {
+    @Test
+    fun `failed apps keep their diagnostics and only real clues count across report formats`() {
+        val dir = Files.createTempDirectory("lumen-partial-").toFile()
+        try {
+            val failed = AppScan(
+                packageName = "com.example.failed", versionCode = 1, uid = null, isSystem = false,
+                installer = null, apkPaths = emptyList(), warnings = listOf("未能读取安装包"),
+                displayName = "示例应用",
+            )
+            val partial = failed.copy(
+                packageName = "com.example.partial", displayName = "部分结果",
+                modelArtifacts = listOf(ModelArtifact("TFLite", ModelCategory.VISION, "APK", "vision.tflite", 256)),
+            )
+            val packages = listOf("com.example.ok", failed.packageName, partial.packageName)
+                .map { PackageRecord(it, "/data/app/base.apk", 1, null, false) }
+            val files = ReportWriter.write(
+                outputDir = dir,
+                device = DeviceInfo("serial", "device", "", "", "test", "", "15", "35", "", "arm64"),
+                packages = packages, scannedPackages = 1,
+                failedPackages = setOf(failed.packageName, partial.packageName),
+                apps = listOf(failed, partial), risks = emptyList(), warnings = emptyList(),
+            )
+
+            val json = Gson().fromJson(files.json.readText(), ScanReport::class.java)
+            assertEquals(1, json.scannedPackages)
+            assertEquals(2, json.failedPackages)
+            assertEquals(failed.warnings, json.apps.first().warnings)
+            val statuses = files.inventory.readLines().drop(1).map { it.substringAfterLast('\t') }
+            assertEquals(listOf("completed", "failed", "failed"), statuses)
+            val markdown = files.markdown.readText()
+            assertTrue("| 扫描成功 | 1 |" in markdown)
+            assertTrue("| 扫描失败 | 2 |" in markdown)
+            assertTrue("| 有关键线索的应用 | 1 |" in markdown)
+            val failureList = markdown.substringAfter("## 扫描未完成的应用")
+            assertTrue("示例应用 · `com.example.failed`" in failureList)
+            assertTrue("部分结果 · `com.example.partial`" in failureList)
+            val clues = markdown.substringBefore("## 扫描未完成的应用")
+            assertFalse(failed.packageName in clues)
+            assertTrue(partial.packageName in clues)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
     @Test
     fun `default report contains prompt hash but not prompt text`() {
         val directory = Files.createTempDirectory("lumen-report-").toFile()

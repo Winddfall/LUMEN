@@ -1,10 +1,38 @@
 package dev.lumen.cli
 
+import java.io.ByteArrayOutputStream
+import java.io.PrintStream
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 class ProgressBarTest {
+    @Test
+    fun `repeated reconnect events print one notice per outage and never count as progress`() {
+        val original = System.out
+        val buffer = ByteArrayOutputStream()
+        try {
+            System.setOut(PrintStream(buffer, true, "UTF-8"))
+            val beam = Ui.Beam(4, "扫描", live = false)
+            beam.update(1)
+            repeat(2) {
+                beam.update(1, "reconnecting")
+                beam.update(1, "reconnecting")
+                beam.update(1, "reconnected")
+            }
+            beam.update(4)
+            beam.update(4, "reconnected")
+            beam.commit()
+        } finally {
+            System.setOut(original)
+        }
+        val lines = buffer.toString("UTF-8").trim().lines()
+        assertEquals(4, lines.size)
+        assertEquals(2, lines.count { "自动重连" in it })
+        assertTrue("25%  1/4" in lines.first())
+        assertTrue("100%  4/4" in lines.last())
+    }
+
     @Test
     fun `nothing scanned shows only the head and the track`() {
         assertEquals("▌" + "░".repeat(30), Ui.plainBar(0, 30))

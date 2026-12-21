@@ -5,6 +5,7 @@ import dev.lumen.PackageRecord
 import dev.lumen.adb.Adb
 import dev.lumen.adb.shellQuote
 import dev.lumen.model.ApkScanCache
+import dev.lumen.model.ApkStreamExtractor
 import java.io.File
 import java.nio.file.Files
 import java.util.zip.ZipEntry
@@ -12,6 +13,7 @@ import java.util.zip.ZipOutputStream
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class DeviceScannerTest {
@@ -38,8 +40,8 @@ class DeviceScannerTest {
                   pull)
                     printf '%s\n' "${'$'}5" >> ${shellQuote(pullLog.path)}
                     cp ${shellQuote(fixture.path)} "${'$'}5"
-                    [ "${'$'}4" != /a/missing.apk ]
-                    exit ${'$'}?
+                    if [ "${'$'}4" = /a/missing.apk ]; then echo "Permission denied"; exit 1; fi
+                    exit 0
                     ;;
                   shell)
                     case "${'$'}4" in
@@ -74,7 +76,8 @@ class DeviceScannerTest {
             val second = result.apps.single { it.packageName == "com.example.b" }
             assertEquals("split.apk!/classes.dex", second.binaryEvidence.single().path)
             assertTrue(second.warnings.isEmpty())
-            assertEquals(packages.map { it.packageName }.toSet(), result.completedPackages)
+            assertEquals(setOf("com.example.b"), result.completedPackages)
+            assertEquals(setOf("com.example.a"), result.failedPackages)
             val pulledFiles = pullLog.readLines().map(::File)
             assertEquals(3, pulledFiles.size)
             assertTrue(pulledFiles.none { it.exists() })
@@ -267,7 +270,7 @@ class DeviceScannerTest {
                     case "${'$'}4" in
                       sh\ /data/local/tmp/lumen_scan_models_*.sh)
                         mt=${'$'}(cat ${shellQuote(mtimeFile.path)})
-                        printf 'K\tcom.example.cached\t/a/base.apk\t123456\t%s\n' "${'$'}mt"
+                        printf 'K\tcom.example.cached\t/a/base.apk\t${fixture.length()}\t%s\n' "${'$'}mt"
                         printf 'D\tcom.example.cached\n#DONE\n'
                         ;;
                     esac
@@ -302,6 +305,40 @@ class DeviceScannerTest {
             // useCache = false bypasses cache.
             scanner.scan(device, packages, useCache = false)
             assertEquals(3, pullLog.readLines().size)
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `oversized label resources select local analysis before streaming any entries`() {
+        val directory = Files.createTempDirectory("lumen-stream-label-").toFile()
+        try {
+            val transfers = directory.resolve("transfers")
+            val unzip = directory.resolve("unzip")
+            unzip.writeText(
+                """
+                #!/bin/sh
+                case "${'$'}1" in
+                  -l) echo '96175496  01-01-2000 00:00 resources.arsc' ;;
+                  -p) echo transfer >> ${shellQuote(transfers.path)} ;;
+                esac
+                """.trimIndent() + "\n"
+            )
+            unzip.setExecutable(true)
+            val script = directory.resolve("adb")
+            script.writeText(
+                """
+                #!/bin/sh
+                export PATH=${shellQuote(directory.path)}:"${'$'}PATH"
+                shift 3
+                exec "${'$'}@"
+                """.trimIndent() + "\n"
+            )
+            script.setExecutable(true)
+            val result = ApkStreamExtractor.tryInspect(Adb(script.path), "serial", "base.apk", 300L * 1024 * 1024)
+            assertNull(result)
+            assertTrue(!transfers.exists())
         } finally {
             directory.deleteRecursively()
         }

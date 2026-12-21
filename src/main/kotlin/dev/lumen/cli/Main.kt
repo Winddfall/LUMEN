@@ -316,12 +316,13 @@ internal fun scan(adb: Adb, inspector: DeviceInspector, options: Options) {
     println()
 
     val beam = Ui.Beam(packages.size, "扫描")
+    val useCache = !options.noCache && System.getenv("LUMEN_NO_CACHE") != "1"
     val result = scanner.scan(
         device = device,
         packages = packages,
-        useCache = !options.noCache && System.getenv("LUMEN_NO_CACHE") != "1",
+        useCache = useCache,
     ) { progress ->
-        beam.update(progress.completed)
+        beam.update(progress.completed, progress.phase)
     }
     beam.commit()
     println()
@@ -329,7 +330,12 @@ internal fun scan(adb: Adb, inspector: DeviceInspector, options: Options) {
     val scopeWarning = if (selection.thirdPartyOnly && selection.skippedSystemCount > 0) {
         "仅扫第三方应用（跳过 ${selection.skippedSystemCount} 个系统应用），全机请加 --all"
     } else null
-    val allWarnings = result.globalWarnings + listOfNotNull(scopeWarning)
+    val failed = result.failedPackages.size
+    val retryHint = if (failed > 0) {
+        "请检查手机连接，使用相同选项重新运行 lumen scan。" +
+            if (useCache) "可复用已缓存且未变更的安装包分析结果。" else ""
+    } else null
+    val allWarnings = result.globalWarnings + listOfNotNull(scopeWarning, retryHint)
 
     val risks = result.apps.mapNotNull(RiskPolicy::assess)
     val files = ReportWriter.write(
@@ -345,7 +351,6 @@ internal fun scan(adb: Adb, inspector: DeviceInspector, options: Options) {
 
     val review = risks.count { it.level == dev.lumen.RiskLevel.REVIEW }
     val llmApps = result.apps.count { it.hasLlmEvidence }
-    val failed = result.failedPackages.size
     val llm = result.apps.filter { it.verdict?.isLlm == true }
 
     val box = Ui.Box()
@@ -357,8 +362,9 @@ internal fun scan(adb: Adb, inspector: DeviceInspector, options: Options) {
     box.line()
     box.divider("结果")
     box.line()
-    box.row("完成", "${result.completedPackages.size} / ${packages.size}" + if (failed > 0) "    " + Ui.red("失败 $failed") else "    " + Ui.dim("失败 0"))
-    box.row("有线索", "${result.apps.size} 个应用")
+    box.row("完成", "${result.completedPackages.size} / ${packages.size}")
+    box.row("失败", if (failed > 0) Ui.red("$failed 个应用") else Ui.dim("0"))
+    box.row("有线索", "${result.apps.count { it.hasScanClues }} 个应用")
     box.row("LLM 候选", if (llmApps > 0) Ui.amber("$llmApps 个") else Ui.dim("0"))
     box.row("建议复核", if (review > 0) Ui.amber("$review 个") else Ui.dim("0"))
     box.line()
@@ -368,7 +374,8 @@ internal fun scan(adb: Adb, inspector: DeviceInspector, options: Options) {
         box.line(Ui.dim("点亮越多，证据越深；不代表正在运行"))
         llm.sortedByDescending { it.verdict?.stage?.rank ?: 0 }.take(8).forEach { app ->
             val name = app.displayName?.takeIf { it.isNotBlank() }
-            val cell = if (name != null) Ui.bold(name) + " " + Ui.dim(app.packageName) else app.packageName
+            val incomplete = if (app.packageName in result.failedPackages) Ui.amber("未完成 ") else ""
+            val cell = incomplete + if (name != null) Ui.bold(name) + " " + Ui.dim(app.packageName) else app.packageName
             val ladder = Ui.ladder(app.verdict!!.stage)
             val nameWidth = (box.width - 4 - Ui.visibleWidth(ladder) - 2).coerceIn(14, 38)
             box.line(Ui.padAnsi(cell, nameWidth) + "  " + ladder)
@@ -384,14 +391,16 @@ internal fun scan(adb: Adb, inspector: DeviceInspector, options: Options) {
 
     allWarnings.forEach { Ui.caution(it) }
     println()
-    if (llm.isEmpty()) {
+    if (failed > 0) {
+        Ui.note("未完成的应用只保留已读到的线索。失败清单见 report.md。")
+    } else if (llm.isEmpty()) {
         Ui.note("可见范围内没有 LLM 候选。普通 ADB 读不到 /data/data，这不等于设备上没有。")
     } else {
         Ui.note("lumen plan 可以把建议复核的应用生成可回滚的后台限制计划。")
     }
     dev.lumen.platform.Notifier.send(
-        "LUMEN 扫描完成",
-        "${result.completedPackages.size} 个应用，LLM 候选 $llmApps，建议复核 $review。报告：${files.markdown.name}",
+        if (failed > 0) "LUMEN 扫描未全部完成" else "LUMEN 扫描完成",
+        "成功 ${result.completedPackages.size} 个，失败 $failed 个，LLM 候选 $llmApps，建议复核 $review。报告：${files.markdown.name}",
     )
 }
 

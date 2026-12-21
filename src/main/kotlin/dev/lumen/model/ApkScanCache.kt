@@ -11,8 +11,7 @@ import java.util.UUID
 
 /**
  * Local disk cache of APK deep-scan results keyed by package, version, path,
- * remote file size, and mtime. Eliminates redundant `adb pull` and analysis on
- * repeated scans when an APK has not changed on the device.
+ * remote file size, mtime, and the language preference used to resolve the label.
  */
 class ApkScanCache(
     private val dir: File = File(LumenHome.dir, "cache/apk-v$SCHEMA_VERSION"),
@@ -23,13 +22,13 @@ class ApkScanCache(
         val remotePath: String,
         val sizeBytes: Long?,
         val mtimeSec: Long?,
+        val preferChinese: Boolean = ApkLabel.preferChinese,
     ) {
         /** Require at least a version or a positive remote file size before caching. */
         val cacheable: Boolean get() = (sizeBytes != null && sizeBytes > 0L) || versionCode != null
 
         fun digest(): String = sha256(
-            "v$SCHEMA_VERSION|$packageName|${versionCode ?: -1}|$remotePath|${sizeBytes ?: -1}|${mtimeSec ?: -1}"
-                .toByteArray(Charsets.UTF_8)
+            "v$SCHEMA_VERSION|$packageName|${versionCode ?: -1}|$remotePath|${sizeBytes ?: -1}|${mtimeSec ?: -1}|$preferChinese"
         )
     }
 
@@ -76,6 +75,6 @@ class ApkScanCache(
     private fun fileFor(key: Key): File = File(dir, "${key.digest()}.json")
 
     companion object {
-        const val SCHEMA_VERSION = 1
+        const val SCHEMA_VERSION = 2
     }
 }

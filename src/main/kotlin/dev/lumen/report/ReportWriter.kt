@@ -53,7 +53,7 @@ object ReportWriter {
             writeText(gson.toJson(report) + "\n")
         }
         val markdownFile = File(outputDir, "report.md").apply {
-            writeText(markdown(report))
+            writeText(markdown(report, failedPackages))
         }
         val blindSpotFile = File(outputDir, "blind-spots.md").apply {
             writeText(
@@ -88,14 +88,15 @@ object ReportWriter {
         return ReportFiles(report, jsonFile, markdownFile, blindSpotFile, inventoryFile)
     }
 
-    private fun markdown(report: ScanReport): String = buildString {
+    private fun markdown(report: ScanReport, failedPackages: Set<String>): String = buildString {
         val reviewCount = report.risks.count { it.level == RiskLevel.REVIEW }
-        val llmApps = report.apps.filter { it.hasLlmEvidence }
-        val otherApps = report.apps.filterNot { it.hasLlmEvidence }
+        val android = report.device.platform.equals("Android", ignoreCase = true)
+        val withClues = if (android) report.apps.filter { it.hasScanClues } else report.apps
+        val (llmApps, otherApps) = withClues.partition { it.hasLlmEvidence }
         val scannedLabel = if (report.device.platform.equals("iOS", ignoreCase = true)) {
             "扫描应用/容器"
         } else {
-            "扫描应用"
+            "扫描成功"
         }
         appendLine("# LUMEN 端侧模型审计报告")
         appendLine()
@@ -118,10 +119,15 @@ object ReportWriter {
         appendLine("| 扫描时间 | ${md(report.metadata.generatedAt)} |")
         appendLine("| $scannedLabel | ${report.scannedPackages} |")
         appendLine("| 扫描失败 | ${report.failedPackages} |")
-        appendLine("| 有关键线索的应用 | ${report.apps.size} |")
+        appendLine("| 有关键线索的应用 | ${withClues.size} |")
         appendLine("| LLM 候选应用 | ${llmApps.size} |")
         appendLine("| 建议复核 | $reviewCount |")
         appendLine()
+
+        if (android && failedPackages.isNotEmpty()) {
+            appendLine("> ${report.failedPackages} 个应用未完成扫描。下方保留了已读到的线索，失败清单见文末。")
+            appendLine()
+        }
 
         appendLine("## 大语言模型候选")
         appendLine()
@@ -178,6 +184,19 @@ object ReportWriter {
             appendLine("## 扫描警告")
             appendLine()
             report.warnings.forEach { appendLine("- $it") }
+        }
+
+        if (android && failedPackages.isNotEmpty()) {
+            appendLine()
+            appendLine("## 扫描未完成的应用")
+            appendLine()
+            appendLine("具体原因见 `report.json` 中对应应用的 `warnings`。")
+            appendLine()
+            val byName = report.apps.associateBy { it.packageName }
+            failedPackages.sorted().forEach { pkg ->
+                val name = byName[pkg]?.displayName?.takeIf { it.isNotBlank() }
+                appendLine("- " + (name?.let { "${md(it)} · " } ?: "") + "`${md(pkg)}`")
+            }
         }
     }
 

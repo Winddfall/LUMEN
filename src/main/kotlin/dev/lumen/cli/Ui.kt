@@ -387,18 +387,33 @@ object Ui {
         return solid.repeat(filled) + head + rest.repeat(width - filled)
     }
 
-    class Beam(val total: Int, val label: String) {
+    class Beam(val total: Int, val label: String, private val live: Boolean = tty) {
         private val started = System.nanoTime()
         private var last = 0L
         private val columns = terminalColumns()
         // Package names moved out of the live line, so the track can use most of the width.
         private val width = (columns - 34).coerceIn(12, 60)
-        private val live = tty
         private var printed = -1
         private val samples = ArrayDeque<Pair<Long, Int>>()
         private var lastEta: Int? = null
+        private var reconnecting = false
 
-        fun update(done: Int) {
+        fun update(done: Int, phase: String = "scan") {
+            if (phase == "reconnecting" || phase == "reconnected") {
+                val waiting = phase == "reconnecting"
+                if (waiting == reconnecting) return
+                reconnecting = waiting
+                samples.clear()
+                lastEta = null
+                last = 0L
+                if (live) {
+                    val status = if (waiting) "$warn 手机连接中断，正在自动重连…" else "$ok 已重连，继续扫描。"
+                    draw(truncateAnsi("  $status", columns - 1))
+                } else if (waiting) {
+                    caution("手机连接中断，正在自动重连。连接恢复后将继续扫描。")
+                }
+                return
+            }
             val pct = if (total == 0) 100 else done * 100 / total
             if (!live) {
                 // No in-place redraw when piped: report a handful of milestones instead of every step.
@@ -409,6 +424,7 @@ object Ui {
                 }
                 return
             }
+            if (reconnecting && done < total) return
             val now = System.nanoTime()
             if (done != total && now - last < 180_000_000L) return
             last = now

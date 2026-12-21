@@ -16,10 +16,11 @@
 
 [中文](../README.md) | **English**
 
-**Local audit tool for on-device LLMs on your phone.**
+**Shine a light on your phone—and see which apps hide an LLM inside.**
 
-More and more mobile apps bundle LLM weights and inference engines locally, which can quietly drain battery and heat up your device.
-LUMEN runs on your computer and scans connected Android phones via standard `adb` (no root required) to surface model files, inference runtimes, and configuration clues in a reproducible report—plus reversible background limits when needed. For power users, it also includes a jailbroken iOS backend over root SSH using the same report format.
+When a phone warms up for no obvious reason or loses battery faster than it should, it isn't always just "a few extra apps left open." On real-device scans, we've already spotted compiled-in on-device LLM code inside everyday apps—including **China Merchants Bank (`cmb.pb`)** and **Xianyu (`com.taobao.idlefish`, Alibaba's secondhand marketplace)**.
+
+Plug your phone into your computer and run `lumen`. Without root on Android, it scans app packages and accessible storage, turns model files, inference runtimes, and config clues into a plain-language report, and can apply **fully reversible** background limits when you want them. *(Jailbroken iOS deep scanning is supported too.)*
 
 | Guided Setup & Scan | Results & Evidence Stages |
 | :---: | :---: |
@@ -29,7 +30,7 @@ LUMEN runs on your computer and scans connected Android phones via standard `adb
 
 ## ✨ What It Does
 
-- **Zero-pull static scan**: Inspects APKs, split APKs, and accessible external storage directly via `adb` without pulling large model weights to your computer. No root required on Android.
+- **Read-only Android scan**. LUMEN checks APKs and accessible external storage on the device, then transfers selected entries or complete APKs for local analysis. It cleans up temporary APKs when the scan ends. No root required.
 - **Staged evidence chain**: Ranks findings from *code present → configured → provisioned → weights on disk*, highlighting LLM candidates while hashing and redacting matched prompt fields by default.
 - **Reversible background limits (Android only)**: Generates a plain-language plan from scan results, applies only `RUN_ANY_IN_BACKGROUND` and standby bucket restrictions after confirmation, verifies every write, and records original values for one-command rollback.
 - **Jailbroken iOS deep scan**: Reads app binaries, resources, and Data / App Group containers over root SSH using the same evidence model and reports.
@@ -108,6 +109,14 @@ lumen ios scan   --identity ~/.ssh/lumen_ipad
 | `--no-cache` | Ignore local APK scan cache (`~/.lumen/cache`) and rescan |
 | `--yes` / `-y` | Skip interactive confirmation prompts |
 | `--host` / `--port` / `--user` / `--identity` | SSH connection options for jailbroken iOS |
+
+### What if Android disconnects during a scan?
+
+Leave the scan running, reconnect the same phone, and approve USB debugging if prompted. LUMEN waits up to 30 seconds per disconnect and retries unfinished work. It checks the size, modification time, and SHA-256 of resumed APKs. If verification tools are unavailable, it starts a fresh transfer.
+
+Partial downloads last only for the current scan. Check the end of `report.md` for apps that still failed after retries. Run the same command again to reuse cached results for unchanged APKs. The `--no-cache` option skips that cache but still allows recovery within a scan.
+
+Each app counts once. Missing completion markers, unreadable APK listings, and failed transfers or analyses of any required APK count as failures. Partial findings remain available. Missing optional configuration files or permission metadata produce separate warnings.
 
 ---
 

@@ -8,7 +8,9 @@ package dev.lumen.adb
 import dev.lumen.DeviceLine
 import dev.lumen.platform.Exec
 import java.io.File
+import java.io.InputStream
 import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
 
 data class ExecResult(
     val code: Int,
@@ -37,39 +39,22 @@ class Adb(private val bin: String = "adb") {
             .redirectErrorStream(true)
             .start()
         val output = StringBuilder()
-        val reader = Thread {
-            try {
-                process.inputStream.bufferedReader().use { input ->
-                    while (true) {
-                        val line = input.readLine() ?: break
-                        synchronized(output) { output.append(line).append('\n') }
-                        try {
-                            onLine?.invoke(line)
-                        } catch (_: Exception) {
-                            // Parsing/progress callbacks must not break process draining.
-                        }
+        val code = drain(process, timeoutSec) { stdout ->
+            stdout.bufferedReader().use { input ->
+                while (!Thread.currentThread().isInterrupted) {
+                    val line = input.readLine() ?: break
+                    output.append(line).append('\n')
+                    try {
+                        onLine?.invoke(line)
+                    } catch (error: InterruptedException) {
+                        throw error
+                    } catch (_: Exception) {
+                        // Parsing/progress callbacks must not break process draining.
                     }
                 }
-            } catch (_: Exception) {
-                // The process can be terminated after the deadline.
             }
         }
-        reader.isDaemon = true
-        reader.start()
-
-        val finished = if (timeoutSec <= 0) {
-            process.waitFor()
-            true
-        } else {
-            process.waitFor(timeoutSec, TimeUnit.SECONDS)
-        }
-        if (!finished) {
-            process.destroyForcibly()
-            reader.join(2_000)
-            return ExecResult(-1, synchronized(output) { output.toString() }, timedOut = true)
-        }
-        reader.join(2_000)
-        return ExecResult(process.exitValue(), synchronized(output) { output.toString() })
+        return ExecResult(code ?: -1, output.toString(), timedOut = code == null)
     }
 
     fun shell(serial: String, command: String, timeoutSec: Long = 180): ExecResult =
@@ -92,30 +77,40 @@ class Adb(private val bin: String = "adb") {
     fun execRawStreaming(
         args: List<String>,
         timeoutSec: Long = 600,
-        onStream: (java.io.InputStream) -> Unit,
+        onStream: (InputStream) -> Unit,
     ): Boolean {
         val process = ProcessBuilder(Exec.argv(bin, args))
             .redirectError(ProcessBuilder.Redirect.DISCARD)
             .start()
-        var streamError: Throwable? = null
-        try {
-            process.inputStream.use(onStream)
-        } catch (error: Throwable) {
-            streamError = error
-            process.destroyForcibly()
+        return drain(process, timeoutSec, onStream) == 0
+    }
+
+    // One deadline covers both a blocked stdout read and process exit. A retry must
+    // never race the previous callback while it is still appending to the same file.
+    private fun drain(process: Process, timeoutSec: Long, consume: (InputStream) -> Unit): Int? {
+        var code = -1
+        var failure: Throwable? = null
+        val reader = thread(name = "lumen-adb-output", isDaemon = true) {
+            try {
+                process.inputStream.use(consume)
+                code = process.waitFor()
+            } catch (error: Throwable) {
+                failure = error
+            }
         }
-        val finished = if (timeoutSec <= 0) {
-            process.waitFor()
-            true
-        } else {
-            process.waitFor(timeoutSec, TimeUnit.SECONDS)
+        val timedOut = try {
+            reader.join(TimeUnit.SECONDS.toMillis(timeoutSec.coerceAtLeast(0)))
+            reader.isAlive
+        } finally {
+            if (reader.isAlive) reader.interrupt()
+            if (process.isAlive) process.destroyForcibly().waitFor()
+            reader.join()
         }
-        if (!finished) {
-            process.destroyForcibly()
-            return false
-        }
-        if (streamError != null) return false
-        return process.exitValue() == 0
+        val error = failure
+        if (error != null && error !is Exception) throw error
+        if (timedOut) return null
+        if (error is InterruptedException) throw error
+        return code
     }
 }
 

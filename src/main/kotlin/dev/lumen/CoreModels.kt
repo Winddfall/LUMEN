@@ -1,7 +1,7 @@
 package dev.lumen
 
 const val SCHEMA_VERSION = 2
-const val TOOL_VERSION = "0.2.0"
+const val TOOL_VERSION = "0.2.1"
 
 data class DeviceLine(
     val serial: String,
@@ -188,6 +188,11 @@ data class AppScan(
     val verdict: CapabilityVerdict? = null,
     val displayName: String? = null,
 ) {
+    /** Diagnostic-only rows still appear in reports, but do not count as a finding. */
+    val hasScanClues: Boolean
+        get() = modelArtifacts.isNotEmpty() || runtimeArtifacts.isNotEmpty() || configArtifacts.isNotEmpty() ||
+            weakClues.isNotEmpty() || binaryEvidence.isNotEmpty() || verdict?.isLlm == true
+
     val hasLlmEvidence: Boolean
         get() = modelArtifacts.any { it.category == ModelCategory.LLM } ||
             configArtifacts.any { it.llmCandidate } ||
